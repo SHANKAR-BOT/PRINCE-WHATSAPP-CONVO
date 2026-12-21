@@ -85,9 +85,3 @@ For manual service setup, use:
 
 The app's `/health` endpoint can be used as the health check. Keep secrets and
 the Neonize session database private.
-
-## Tests
-
-```sh
-python -m unittest discover -s tests -v
-```
