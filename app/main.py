@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import hmac
 import httpx
 import io
@@ -10,15 +11,18 @@ import os
 import re
 import secrets
 import time
+import uuid
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any, Awaitable, Callable
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse
 from neonize.exc import NeonizeError
 from pymongo import MongoClient
+from pymongo.errors import DuplicateKeyError
 from starlette.middleware.sessions import SessionMiddleware
 
 PHONE_PATTERN = re.compile(r"^\+?[1-9]\d{7,14}$")
@@ -26,6 +30,7 @@ MAX_MESSAGE_LENGTH = 4096
 MAX_MESSAGE_BANK_BYTES = 16 * 1024
 MAX_SCHEDULED_MESSAGES = 100
 MAX_SCHEDULE_INTERVAL_SECONDS = 24 * 60 * 60
+USERNAME_PATTERN = re.compile(r"^[a-zA-Z0-9_.-]{3,32}$")
 LOGGER = logging.getLogger(__name__)
 MESSAGE_BANK_URLS = {
     "capital": "https://raw.githubusercontent.com/SHANKAR-BOT/WHATSAPP-TXT-FILE/refs/heads/main/CAPITAL.txt",
@@ -52,7 +57,7 @@ label{display:block;color:#b9cbbf;font-size:12px;font-weight:650;margin:12px 0 6
 </style></head>
 <body><main class="shell">
 <header class="top"><div class="brand"><div class="logo">P</div><div><h1>PRINCE MALHOTRA</h1><small>WhatsApp Control Center · Neonize</small></div></div><div><span class="tag">SECURE CONSOLE</span> <button id="logout" class="secondary hidden">Sign out</button></div></header>
-<section id="login-view" class="login"><div class="card"><h2>Welcome back</h2><p>Sign in with the dashboard API token configured on your server.</p><form id="login-form"><label for="token">Dashboard token</label><input id="token" type="password" autocomplete="current-password" required><button class="full">Sign in</button></form><div class="notice" id="login-notice"></div></div></section>
+<section id="login-view" class="login"><div class="card"><h2>Your WhatsApp workspace</h2><p>Create your own account or sign in. Every account has a separate WhatsApp session and message queue.</p><form id="login-form"><label for="username">Username</label><input id="username" name="username" minlength="3" maxlength="32" autocomplete="username" required><label for="password">Password</label><input id="password" name="password" type="password" minlength="12" autocomplete="current-password" required><button class="full">Sign in</button></form><button id="show-signup" class="secondary full" type="button">Create account</button><form id="signup-form" class="hidden"><label for="new-username">Choose a username</label><input id="new-username" name="username" minlength="3" maxlength="32" autocomplete="username" required><label for="new-password">Create a password (12+ characters)</label><input id="new-password" name="password" type="password" minlength="12" autocomplete="new-password" required><button class="full">Create my account</button></form><div class="notice" id="login-notice"></div></div></section>
 <section id="app-view" class="hidden">
 <div class="grid">
 <article class="card wide" id="connection-card"><h2>1. Connect WhatsApp</h2><p id="connection-help">Scan the QR with another phone, or generate a pairing code for this phone.</p><div id="connection-status" class="notice">Checking connection…</div><button id="start-qr" class="secondary" type="button">Generate QR code</button><img id="pairing-qr" class="hidden" alt="WhatsApp device pairing QR code" width="240" height="240"><form id="pair-code-form"><label for="pair-phone">Pair using this phone number</label><div class="phone-action"><select name="country_code" data-country-code aria-label="Country calling code" required></select><input id="pair-phone" name="phone" type="tel" inputmode="numeric" placeholder="9876543210" required><button>Generate pairing code</button></div><p class="muted">WhatsApp → Linked devices → Link a device → Link with phone number instead.</p></form><div id="pairing-code" class="tag hidden"></div><div class="notice" id="pair-code-notice"></div></article>
@@ -68,11 +73,13 @@ function internationalNumber(number,countryCode){const value=String(number||'').
 let scheduledMessages=[];
 function renderScheduledMessages(messages){scheduledMessages=messages;$('#schedule-text').value=messages.join('\n');notice($('#schedule-notice'),messages.length+' message(s) ready.')}
 async function loadScheduledBank(bank){if(bank==='custom'){scheduledMessages=[];$('#schedule-text').value='';notice($('#schedule-notice'),'Write one message per line.');return}notice($('#schedule-notice'),'Loading text file…');try{const d=await api('/ui/message-bank/'+encodeURIComponent(bank)+'/messages');renderScheduledMessages(d.messages)}catch(e){scheduledMessages=[];$('#schedule-text').value='';notice($('#schedule-notice'),e.message,true)}}
-async function loadScheduleConfiguration(){try{const d=await api('/ui/message-configuration');if(d.configured){$('#schedule-bank').value=d.bank;$('#schedule-phone').value='+'+d.recipient;$('#schedule-interval').value=d.interval_seconds;$('#schedule-loop').value=d.loop?'loop':'once';renderScheduledMessages(d.messages);const state=await api('/ui/state'),contact=state.contacts.find(row=>row.phone===d.recipient);if(contact){$('#schedule-name').value=contact.name;$('#schedule-consent').value=contact.consent_note;$('#schedule-confirmed').checked=contact.opted_in}notice($('#schedule-notice'),'Saved configuration loaded.')}else{await loadScheduledBank($('#schedule-bank').value)}}catch(e){notice($('#schedule-notice'),e.message,true)}}
+async function loadScheduleConfiguration(){try{const d=await api('/ui/message-configuration');if(d.configured){$('#schedule-bank').value=d.bank;$('#schedule-phone').value='+'+d.recipient;$('#schedule-name').value=d.name;$('#schedule-consent').value=d.consent_note;$('#schedule-confirmed').checked=true;$('#schedule-interval').value=d.interval_seconds;$('#schedule-loop').value=d.loop?'loop':'once';renderScheduledMessages(d.messages);notice($('#schedule-notice'),'Saved configuration loaded.')}else{await loadScheduledBank($('#schedule-bank').value)}}catch(e){notice($('#schedule-notice'),e.message,true)}}
 function updateScheduleStatus(schedule){const configured=schedule.configured,total=schedule.total||0,position=schedule.position||0,looping=schedule.loop&&configured;const progress=looping?`Cycle ${(schedule.cycles_completed||0)+1} · ${position}/${total} sent`:`${position}/${total} messages sent`;$('#schedule-progress').textContent=configured?`${schedule.enabled?'Running':'Stopped'} · ${progress}${schedule.last_error?' · '+schedule.last_error:''}`:'Save your configuration before starting.';$('#schedule-progress').className='notice'+(schedule.last_error?' error':'');$('#schedule-start').disabled=!configured||schedule.enabled||(!looping&&position>=total);$('#schedule-stop').disabled=!schedule.enabled}
 function show(logged,csrf){document.body.dataset.csrf=csrf||'';$('#login-view').classList.toggle('hidden',logged);$('#app-view').classList.toggle('hidden',!logged);$('#logout').classList.toggle('hidden',!logged);if(logged){loadStatus();loadScheduleConfiguration()}}
 async function loadStatus(){try{const d=await api('/ui/status'),connected=d.connected,linked=d.linked,pairing=d.pairing;$('#connection-status').textContent=d.error||(connected?'WhatsApp connected':linked?'Saved session found, but WhatsApp is not connected':d.qr_code?'Scan this QR code with WhatsApp':d.pairing_code?'Enter this pairing code in WhatsApp':pairing?'Starting pairing…':'Not connected yet. Generate a QR code or pairing code.');$('#connection-status').className='notice '+(connected?'good':d.error?'error':'');$('#connection-help').textContent=d.error?'Check the Render logs for the connection error.':connected?'WhatsApp is ready. Configure and save your message queue below.':linked?'If this is not your WhatsApp account, set NEONIZE_DB_PATH in Render to a new filename, then restart the service to start fresh.':pairing?'Waiting for WhatsApp pairing details. The QR will appear here when ready.':'Use the QR with another phone, or enter the WhatsApp number for phone pairing.';$('#pairing-qr').src=d.qr_code||'';$('#pairing-qr').classList.toggle('hidden',!d.qr_code);$('#pairing-code').textContent=d.pairing_code||'';$('#pairing-code').classList.toggle('hidden',!d.pairing_code);$('#pair-code-form').classList.toggle('hidden',connected);$('#start-qr').classList.toggle('hidden',connected);$('#start-qr').disabled=pairing;$('#pair-code-form').querySelector('button').disabled=pairing;$('#queue-card').classList.toggle('hidden',!connected);updateScheduleStatus(d.schedule)}catch(e){notice($('#connection-status'),e.message,true)}}
-$('#login-form').onsubmit=async e=>{e.preventDefault();try{const d=await api('/ui/login',{token:$('#token').value});$('#token').value='';show(true,d.csrf)}catch(x){notice($('#login-notice'),x.message,true)}};
+$('#login-form').onsubmit=async e=>{e.preventDefault();const f=new FormData(e.target);try{const d=await api('/ui/login',{username:f.get('username'),password:f.get('password')});e.target.reset();show(true,d.csrf)}catch(x){notice($('#login-notice'),x.message,true)}};
+$('#show-signup').onclick=()=>{$('#signup-form').classList.toggle('hidden');notice($('#login-notice'),'')};
+$('#signup-form').onsubmit=async e=>{e.preventDefault();const f=new FormData(e.target);try{const d=await api('/ui/signup',{username:f.get('username'),password:f.get('password')});e.target.reset();show(true,d.csrf)}catch(x){notice($('#login-notice'),x.message,true)}};
 $('#logout').onclick=async()=>{try{const d=await api('/ui/logout',{});show(false,d.csrf)}catch(e){notice($('#login-notice'),e.message,true)}};
 $('#schedule-bank').onchange=e=>loadScheduledBank(e.target.value);
 $('#schedule-text').oninput=()=>{scheduledMessages=$('#schedule-text').value.split(/\r?\n/).map(line=>line.trim()).filter(Boolean);notice($('#schedule-notice'),scheduledMessages.length+' message(s) entered.')};
@@ -114,21 +121,44 @@ class Settings:
         )
 
 
+@dataclass
+class WhatsAppRuntime:
+    user_id: str
+    client: Any
+    qr_code: str | None = None
+    pairing_code: str | None = None
+    connect_task: Any | None = None
+    connected: bool = False
+    connection_error: str | None = None
+    started_monotonic: float = 0
+    messages_sent: int = 0
+    console_events: list[dict[str, str]] = field(default_factory=list)
+    scheduler_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+
+
 def normalize_phone(value: str) -> str:
     if not PHONE_PATTERN.fullmatch(value):
         raise ValueError("Phone number must be in international format")
     return value.lstrip("+")
 
 
-def record_console_event(application: FastAPI, message: str) -> None:
-    events = application.state.console_events
-    events.append(
-        {
-            "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-            "message": message,
-        }
+def hash_password(password: str, salt: bytes | None = None) -> tuple[str, str]:
+    password_salt = salt or secrets.token_bytes(16)
+    digest = hashlib.scrypt(
+        password.encode("utf-8"),
+        salt=password_salt,
+        n=2**14,
+        r=8,
+        p=1,
+        dklen=32,
     )
-    del events[:-50]
+    return password_salt.hex(), digest.hex()
+
+
+def verify_password(password: str, salt_hex: str, expected_hex: str) -> bool:
+    salt = bytes.fromhex(salt_hex)
+    _, actual_hex = hash_password(password, salt)
+    return hmac.compare_digest(actual_hex, expected_hex)
 
 
 def parse_message_bank(message_bank: str) -> list[str]:
@@ -154,19 +184,96 @@ def create_app(
     settings: Settings | None = None,
     database: Any | None = None,
     neonize_client: Any | None = None,
+    neonize_client_factory: Callable[[str], Any] | None = None,
     message_bank_loader: Callable[[str], Awaitable[str]] | None = None,
 ) -> FastAPI:
-    async def connect_whatsapp(application: FastAPI) -> None:
-        connect_task = application.state.neonize_connect_task
-        if connect_task is None or connect_task.done():
-            record_console_event(application, "Neonize connection started")
-            application.state.neonize_connect_task = (
-                await application.state.neonize_client.connect()
+    def record_runtime_event(runtime: WhatsAppRuntime, message: str) -> None:
+        runtime.console_events.append(
+            {
+                "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                "message": message,
+            }
+        )
+        del runtime.console_events[:-50]
+
+    async def runtime_for(user_id: str) -> WhatsAppRuntime:
+        async with application.state.runtime_lock:
+            existing = application.state.runtimes.get(user_id)
+            if existing is not None:
+                return existing
+            if neonize_client is not None and not application.state.runtimes:
+                client = neonize_client
+            else:
+                configured_path = Path(application.state.settings.neonize_db_path)
+                session_directory = configured_path.parent / (
+                    f"{configured_path.stem}-sessions"
+                )
+                session_directory.mkdir(parents=True, exist_ok=True)
+                session_directory.chmod(0o700)
+                session_path = str(session_directory / f"{user_id}.db")
+                if neonize_client_factory is not None:
+                    client = neonize_client_factory(session_path)
+                else:
+                    from neonize.aioze.client import NewAClient
+
+                    client = NewAClient(session_path)
+            runtime = WhatsAppRuntime(
+                user_id=user_id,
+                client=client,
+                started_monotonic=time.monotonic(),
+            )
+            from neonize.aioze.events import (
+                ConnectedEv,
+                DisconnectedEv,
+                LoggedOutEv,
+                StreamReplacedEv,
             )
 
-    async def deliver_message(application: FastAPI, recipient: str, message: str) -> Any:
+            async def save_qr(_client: Any, qr_data: bytes) -> None:
+                import segno
+
+                image = io.BytesIO()
+                segno.make_qr(qr_data).save(image, kind="png", scale=5)
+                encoded = base64.b64encode(image.getvalue()).decode("ascii")
+                runtime.qr_code = f"data:image/png;base64,{encoded}"
+                runtime.pairing_code = None
+
+            async def update_pairing_code(
+                _client: Any, _code: str, connected: bool
+            ) -> None:
+                if connected:
+                    runtime.pairing_code = None
+
+            async def on_connected(_client: Any, _event: Any) -> None:
+                runtime.connected = True
+                runtime.connection_error = None
+
+            async def on_disconnected(_client: Any, _event: Any) -> None:
+                runtime.connected = False
+
+            client.qr(save_qr)
+            client.paircode(update_pairing_code)
+            client.event(ConnectedEv)(on_connected)
+            client.event(DisconnectedEv)(on_disconnected)
+            client.event(StreamReplacedEv)(on_disconnected)
+            client.event(LoggedOutEv)(on_disconnected)
+            application.state.runtimes[user_id] = runtime
+            if client.is_logged_in:
+                await connect_whatsapp(runtime)
+            return runtime
+
+    async def connect_whatsapp(runtime: WhatsAppRuntime) -> None:
+        task = runtime.connect_task
+        if task is None or task.done():
+            runtime.connection_error = None
+            runtime.connect_task = await runtime.client.connect()
+
+    async def deliver_message(
+        application: FastAPI, runtime: WhatsAppRuntime, recipient: str, message: str
+    ) -> Any:
+        contact_id = f"{runtime.user_id}:{recipient}"
         contact = application.state.database["contacts"].find_one(
-            {"_id": recipient, "opted_in": True}
+            {"_id": contact_id, "user_id": runtime.user_id, "opted_in": True}
         )
         if not contact:
             raise HTTPException(status_code=403, detail="Recipient has not opted in")
@@ -179,9 +286,9 @@ def create_app(
                 status_code=422,
                 detail="Personalized message must be 4096 characters or fewer",
             )
-        client = application.state.neonize_client
+        client = runtime.client
         if (
-            not application.state.whatsapp_connected
+            not runtime.connected
             or not client.is_logged_in
         ):
             raise HTTPException(status_code=503, detail="WhatsApp is not connected")
@@ -191,45 +298,49 @@ def create_app(
             raise HTTPException(
                 status_code=502, detail="Neonize could not send the message"
             ) from None
-        application.state.messages_sent += 1
-        record_console_event(application, "Message sent successfully")
+        runtime.messages_sent += 1
         return result
 
     async def scheduled_sender(application: FastAPI) -> None:
         configurations = application.state.database["message_configurations"]
         while True:
             async with application.state.scheduler_lock:
-                config = configurations.find_one({"_id": "active"})
-                if (
-                    config
-                    and config.get("enabled")
-                    and config.get("next_index", 0) < len(config.get("messages", []))
-                    and application.state.whatsapp_connected
-                    and application.state.neonize_client.is_logged_in
-                ):
-                    now = datetime.now(timezone.utc)
-                    next_send_at = config.get("next_send_at") or now
-                    if next_send_at.tzinfo is None:
-                        next_send_at = next_send_at.replace(tzinfo=timezone.utc)
-                    if next_send_at <= now:
+                configs = list(configurations.find({"enabled": True}))
+                for config in configs:
+                    user_id = config.get("user_id")
+                    if not isinstance(user_id, str):
+                        continue
+                    runtime = await runtime_for(user_id)
+                    async with runtime.scheduler_lock:
+                        if (
+                            not runtime.connected
+                            or not runtime.client.is_logged_in
+                            or config.get("next_index", 0)
+                            >= len(config.get("messages", []))
+                        ):
+                            continue
+                        now = datetime.now(timezone.utc)
+                        next_send_at = config.get("next_send_at") or now
+                        if next_send_at.tzinfo is None:
+                            next_send_at = next_send_at.replace(tzinfo=timezone.utc)
+                        if next_send_at > now:
+                            continue
                         try:
                             await deliver_message(
                                 application,
+                                runtime,
                                 config["recipient"],
                                 config["messages"][config["next_index"]],
                             )
                         except HTTPException as error:
                             configurations.update_one(
-                                {"_id": "active"},
+                                {"_id": config["_id"], "user_id": user_id},
                                 {
                                     "$set": {
                                         "enabled": False,
                                         "last_error": error.detail,
                                     }
                                 },
-                            )
-                            record_console_event(
-                                application, "Scheduled sending paused after an error"
                             )
                         else:
                             next_index = config["next_index"] + 1
@@ -241,7 +352,7 @@ def create_app(
                                 cycles_completed += 1
                             finished = completed and not looping
                             configurations.update_one(
-                                {"_id": "active"},
+                                {"_id": config["_id"], "user_id": user_id},
                                 {
                                     "$set": {
                                         "next_index": next_index,
@@ -259,19 +370,11 @@ def create_app(
                                     "$unset": {"last_error": ""},
                                 },
                             )
-                            if finished:
-                                record_console_event(
-                                    application, "Scheduled message queue completed"
-                                )
-                            elif completed:
-                                record_console_event(
-                                    application, "Scheduled message loop restarted"
-                                )
             await asyncio.sleep(1)
 
-    def schedule_status() -> dict[str, Any]:
+    def schedule_status(user_id: str) -> dict[str, Any]:
         config = application.state.database["message_configurations"].find_one(
-            {"_id": "active"}
+            {"_id": f"active:{user_id}", "user_id": user_id}
         )
         if not config:
             return {"configured": False, "enabled": False, "position": 0, "total": 0}
@@ -296,74 +399,18 @@ def create_app(
             client.admin.command("ping")
             application.state.mongo_client = client
             application.state.database = client[application.state.settings.mongo_db_name]
-        application.state.database["contacts"].create_index("opted_in")
-        application.state.database["message_configurations"].create_index("enabled")
-        if neonize_client is None:
-            from neonize.aioze.client import NewAClient
-
-            application.state.neonize_client = NewAClient(
-                application.state.settings.neonize_db_path
-            )
-        else:
-            application.state.neonize_client = neonize_client
-        from neonize.aioze.events import (
-            ConnectedEv,
-            DisconnectedEv,
-            LoggedOutEv,
-            StreamReplacedEv,
+        application.state.database["users"].create_index("username", unique=True)
+        application.state.database["contacts"].create_index(
+            [("user_id", 1), ("phone", 1)]
         )
-
-        application.state.qr_code = None
-        application.state.pairing_code = None
-        application.state.neonize_connect_task = None
-        application.state.whatsapp_connected = False
-        application.state.started_monotonic = time.monotonic()
-        application.state.messages_sent = 0
-        application.state.console_events = []
-        application.state.connection_error_logged = False
-        application.state.last_connected = False
+        application.state.database["message_configurations"].create_index(
+            [("user_id", 1), ("enabled", 1)]
+        )
+        application.state.runtimes = {}
+        application.state.runtime_lock = asyncio.Lock()
         application.state.scheduler_lock = asyncio.Lock()
         application.state.scheduler_task = None
-        record_console_event(application, "Dashboard service started")
-
-        async def save_qr(_client: Any, qr_data: bytes) -> None:
-            import segno
-
-            image = io.BytesIO()
-            segno.make_qr(qr_data).save(image, kind="png", scale=5)
-            encoded = base64.b64encode(image.getvalue()).decode("ascii")
-            application.state.qr_code = f"data:image/png;base64,{encoded}"
-            application.state.pairing_code = None
-            record_console_event(application, "WhatsApp pairing QR is ready")
-
-        async def update_pairing_code(
-            _client: Any, _code: str, connected: bool
-        ) -> None:
-            if connected:
-                application.state.pairing_code = None
-
-        async def on_whatsapp_connected(_client: Any, _event: Any) -> None:
-            application.state.whatsapp_connected = True
-
-        async def on_whatsapp_disconnected(_client: Any, _event: Any) -> None:
-            application.state.whatsapp_connected = False
-
-        application.state.neonize_client.qr(save_qr)
-        application.state.neonize_client.paircode(update_pairing_code)
-        application.state.neonize_client.event(ConnectedEv)(on_whatsapp_connected)
-        application.state.neonize_client.event(DisconnectedEv)(
-            on_whatsapp_disconnected
-        )
-        application.state.neonize_client.event(StreamReplacedEv)(
-            on_whatsapp_disconnected
-        )
-        application.state.neonize_client.event(LoggedOutEv)(
-            on_whatsapp_disconnected
-        )
-
         try:
-            if application.state.neonize_client.is_logged_in:
-                await connect_whatsapp(application)
             application.state.scheduler_task = asyncio.create_task(
                 scheduled_sender(application)
             )
@@ -376,11 +423,12 @@ def create_app(
                     await scheduler_task
                 except asyncio.CancelledError:
                     pass
-            connect_task = application.state.neonize_connect_task
-            if connect_task is not None:
-                await application.state.neonize_client.disconnect()
+            for runtime in application.state.runtimes.values():
+                if runtime.connect_task is not None:
+                    await runtime.client.disconnect()
                 try:
-                    await connect_task
+                    if runtime.connect_task is not None:
+                        await runtime.connect_task
                 except NeonizeError:
                     LOGGER.exception("Neonize connection stopped with an error")
             if application.state.mongo_client is not None:
@@ -406,12 +454,26 @@ def create_app(
     )
 
     def require_dashboard_session(request: Request) -> str:
-        if request.session.get("authenticated") is not True:
+        user_id = request.session.get("user_id")
+        if not isinstance(user_id, str):
             raise HTTPException(status_code=401, detail="Sign in required")
         token = request.session.get("csrf")
         if not isinstance(token, str):
             raise HTTPException(status_code=401, detail="Sign in required")
         return token
+
+    def current_user_id(request: Request) -> str:
+        require_dashboard_session(request)
+        user_id = request.session.get("user_id")
+        if not isinstance(user_id, str):
+            raise HTTPException(status_code=401, detail="Sign in required")
+        return user_id
+
+    def establish_session(request: Request, user_id: str) -> str:
+        csrf = secrets.token_urlsafe(32)
+        request.session.clear()
+        request.session.update({"user_id": user_id, "csrf": csrf})
+        return csrf
 
     def check_csrf(request: Request, csrf_token: str) -> None:
         supplied = request.headers.get("X-CSRF-Token", "")
@@ -426,21 +488,65 @@ def create_app(
     def dashboard() -> HTMLResponse:
         return HTMLResponse(PAGE)
 
+    @application.post("/ui/signup")
+    async def signup(request: Request) -> dict[str, str]:
+        try:
+            payload = await request.json()
+        except ValueError:
+            raise HTTPException(status_code=400, detail="Invalid JSON") from None
+        username = payload.get("username") if isinstance(payload, dict) else None
+        password = payload.get("password") if isinstance(payload, dict) else None
+        if not isinstance(username, str) or not USERNAME_PATTERN.fullmatch(username):
+            raise HTTPException(
+                status_code=422,
+                detail="Username must be 3–32 letters, numbers, dots, dashes, or underscores",
+            )
+        if not isinstance(password, str) or not 12 <= len(password) <= 256:
+            raise HTTPException(
+                status_code=422, detail="Password must contain 12–256 characters"
+            )
+        salt, password_hash = hash_password(password)
+        user_id = uuid.uuid4().hex
+        try:
+            application.state.database["users"].insert_one(
+                {
+                    "_id": user_id,
+                    "username": username.lower(),
+                    "password_salt": salt,
+                    "password_hash": password_hash,
+                    "created_at": datetime.now(timezone.utc),
+                }
+            )
+        except DuplicateKeyError:
+            raise HTTPException(
+                status_code=409, detail="That username is already in use"
+            ) from None
+        return {"csrf": establish_session(request, user_id)}
+
     @application.post("/ui/login")
     async def login(request: Request) -> dict[str, str]:
         try:
             payload = await request.json()
         except ValueError:
             raise HTTPException(status_code=400, detail="Invalid JSON") from None
-        token = payload.get("token") if isinstance(payload, dict) else None
-        if not isinstance(token, str) or not hmac.compare_digest(
-            token.encode(), application.state.settings.api_token.encode()
+        username = payload.get("username") if isinstance(payload, dict) else None
+        password = payload.get("password") if isinstance(payload, dict) else None
+        user = (
+            application.state.database["users"].find_one(
+                {"username": username.strip().lower()}
+            )
+            if isinstance(username, str)
+            else None
+        )
+        if (
+            not user
+            or not isinstance(password, str)
+            or not verify_password(
+                password, user["password_salt"], user["password_hash"]
+            )
         ):
-            raise HTTPException(status_code=401, detail="Invalid dashboard token")
-        csrf = secrets.token_urlsafe(32)
-        request.session.clear()
-        request.session.update({"authenticated": True, "csrf": csrf})
-        return {"csrf": csrf}
+            raise HTTPException(status_code=401, detail="Invalid username or password")
+        return {"csrf": establish_session(request, user["_id"])}
 
     @application.post("/ui/logout")
     async def logout(request: Request) -> dict[str, str]:
@@ -452,26 +558,16 @@ def create_app(
     @application.get("/ui/state")
     def dashboard_state(request: Request) -> dict[str, Any]:
         csrf = require_dashboard_session(request)
-        rows = application.state.database["contacts"].find({}).sort("updated_at", -1).limit(200)
-        contacts = [
-            {
-                "phone": row["_id"],
-                "name": row.get("name", ""),
-                "opted_in": bool(row.get("opted_in")),
-                "consent_note": row.get("consent_note", ""),
-            }
-            for row in rows
-        ]
-        return {"csrf": csrf, "contacts": contacts}
+        user = application.state.database["users"].find_one(
+            {"_id": current_user_id(request)}
+        )
+        return {"csrf": csrf, "username": user["username"]}
 
     @application.get("/ui/groups")
     async def joined_groups(request: Request) -> dict[str, Any]:
-        require_dashboard_session(request)
-        client = application.state.neonize_client
-        if (
-            not application.state.whatsapp_connected
-            or not client.is_logged_in
-        ):
+        runtime = await runtime_for(current_user_id(request))
+        client = runtime.client
+        if not runtime.connected or not client.is_logged_in:
             raise HTTPException(status_code=503, detail="WhatsApp is not connected")
         try:
             joined = await client.get_joined_groups()
@@ -555,9 +651,9 @@ def create_app(
 
     @application.get("/ui/message-configuration")
     def get_message_configuration(request: Request) -> dict[str, Any]:
-        require_dashboard_session(request)
+        user_id = current_user_id(request)
         config = application.state.database["message_configurations"].find_one(
-            {"_id": "active"}
+            {"_id": f"active:{user_id}", "user_id": user_id}
         )
         if config is None:
             return {"configured": False}
@@ -565,6 +661,8 @@ def create_app(
             "configured": True,
             "bank": config["bank"],
             "recipient": config["recipient"],
+            "name": config.get("recipient_name", ""),
+            "consent_note": config.get("consent_note", ""),
             "interval_seconds": config["interval_seconds"],
             "messages": config["messages"],
             "next_index": config["next_index"],
@@ -578,6 +676,7 @@ def create_app(
     async def save_message_configuration(request: Request) -> dict[str, Any]:
         csrf = require_dashboard_session(request)
         check_csrf(request, csrf)
+        user_id = current_user_id(request)
         try:
             payload = await request.json()
         except ValueError:
@@ -619,18 +718,33 @@ def create_app(
         loop = payload.get("loop", False)
         if not isinstance(loop, bool):
             raise HTTPException(status_code=422, detail="Loop must be true or false")
+        name = payload.get("name")
+        note = payload.get("consent_note")
+        if (
+            not isinstance(name, str)
+            or not name.strip()
+            or len(name.strip()) > 80
+            or any(ord(character) < 32 or ord(character) == 127 for character in name)
+        ):
+            raise HTTPException(status_code=422, detail="Enter a valid recipient name")
+        if not isinstance(note, str) or not note.strip() or len(note.strip()) > 300:
+            raise HTTPException(status_code=422, detail="Enter a valid consent record")
+        contact_id = f"{user_id}:{recipient}"
         contact = application.state.database["contacts"].find_one(
-            {"_id": recipient, "opted_in": True}
+            {"_id": contact_id, "user_id": user_id, "opted_in": True}
         )
         if not contact:
             raise HTTPException(status_code=403, detail="Recipient has not opted in")
         async with application.state.scheduler_lock:
             application.state.database["message_configurations"].update_one(
-                {"_id": "active"},
+                {"_id": f"active:{user_id}", "user_id": user_id},
                 {
                     "$set": {
+                        "user_id": user_id,
                         "bank": bank,
                         "recipient": recipient,
+                        "recipient_name": name.strip(),
+                        "consent_note": note.strip(),
                         "messages": [message.strip() for message in raw_messages],
                         "interval_seconds": interval,
                         "loop": loop,
@@ -649,9 +763,15 @@ def create_app(
     async def start_scheduled_messages(request: Request) -> dict[str, Any]:
         csrf = require_dashboard_session(request)
         check_csrf(request, csrf)
+        user_id = current_user_id(request)
+        runtime = await runtime_for(user_id)
+        if not runtime.connected or not runtime.client.is_logged_in:
+            raise HTTPException(status_code=503, detail="Connect WhatsApp before starting")
         async with application.state.scheduler_lock:
             configurations = application.state.database["message_configurations"]
-            config = configurations.find_one({"_id": "active"})
+            config = configurations.find_one(
+                {"_id": f"active:{user_id}", "user_id": user_id}
+            )
             if config is None:
                 raise HTTPException(
                     status_code=409, detail="Save a message configuration first"
@@ -664,11 +784,15 @@ def create_app(
             if config.get("enabled"):
                 return {"status": "started"}
             if not application.state.database["contacts"].find_one(
-                {"_id": config["recipient"], "opted_in": True}
+                {
+                    "_id": f"{user_id}:{config['recipient']}",
+                    "user_id": user_id,
+                    "opted_in": True,
+                }
             ):
                 raise HTTPException(status_code=403, detail="Recipient has not opted in")
             configurations.update_one(
-                {"_id": "active"},
+                {"_id": f"active:{user_id}", "user_id": user_id},
                 {
                     "$set": {
                         "enabled": True,
@@ -685,7 +809,10 @@ def create_app(
         check_csrf(request, csrf)
         async with application.state.scheduler_lock:
             result = application.state.database["message_configurations"].update_one(
-                {"_id": "active"},
+                {
+                    "_id": f"active:{current_user_id(request)}",
+                    "user_id": current_user_id(request),
+                },
                 {"$set": {"enabled": False}},
             )
             if not result.matched_count:
@@ -695,76 +822,64 @@ def create_app(
         return {"status": "stopped"}
 
     @application.get("/ui/status")
-    def whatsapp_status(request: Request) -> dict[str, Any]:
-        require_dashboard_session(request)
-        client = application.state.neonize_client
+    async def whatsapp_status(request: Request) -> dict[str, Any]:
+        user_id = current_user_id(request)
+        runtime = await runtime_for(user_id)
+        client = runtime.client
         linked = bool(client.is_logged_in)
-        connected = linked and application.state.whatsapp_connected
-        connect_task = application.state.neonize_connect_task
+        connected = linked and runtime.connected
+        connect_task = runtime.connect_task
         pairing = not linked and (
-            application.state.qr_code is not None
-            or application.state.pairing_code is not None
+            runtime.qr_code is not None
+            or runtime.pairing_code is not None
             or connect_task is not None and not connect_task.done()
         )
-        if connected != application.state.last_connected:
-            record_console_event(
-                application,
-                "WhatsApp connected" if connected else "WhatsApp disconnected",
-            )
-            application.state.last_connected = connected
         if connect_task is not None and connect_task.done():
             try:
                 connect_task.result()
             except NeonizeError:
-                if not application.state.connection_error_logged:
-                    LOGGER.exception("Neonize connection failed")
-                    record_console_event(application, "WhatsApp connection failed")
-                    application.state.connection_error_logged = True
+                LOGGER.exception("Neonize connection failed for user %s", user_id)
+                runtime.connection_error = "WhatsApp connection failed"
                 return {
                     "connected": False,
                     "linked": linked,
                     "pairing": False,
                     "qr_code": None,
                     "pairing_code": None,
-                    "error": "WhatsApp connection failed",
+                    "error": runtime.connection_error,
                     "uptime_seconds": int(
-                        time.monotonic() - application.state.started_monotonic
+                        time.monotonic() - runtime.started_monotonic
                     ),
-                    "messages_sent": application.state.messages_sent,
-                    "console_events": application.state.console_events,
-                    "schedule": schedule_status(),
+                    "messages_sent": runtime.messages_sent,
+                    "console_events": runtime.console_events,
+                    "schedule": schedule_status(user_id),
                 }
         return {
             "connected": connected,
             "linked": linked,
             "pairing": pairing,
-            "qr_code": None if linked else application.state.qr_code,
-            "pairing_code": None if linked else application.state.pairing_code,
-            "error": None,
+            "qr_code": None if linked else runtime.qr_code,
+            "pairing_code": None if linked else runtime.pairing_code,
+            "error": runtime.connection_error,
             "uptime_seconds": int(
-                time.monotonic() - application.state.started_monotonic
+                time.monotonic() - runtime.started_monotonic
             ),
-            "messages_sent": application.state.messages_sent,
-            "console_events": application.state.console_events,
-            "schedule": schedule_status(),
+            "messages_sent": runtime.messages_sent,
+            "console_events": runtime.console_events,
+            "schedule": schedule_status(user_id),
         }
 
     @application.post("/ui/pair-qr")
     async def start_qr_pairing(request: Request) -> dict[str, str]:
         csrf = require_dashboard_session(request)
         check_csrf(request, csrf)
-        if application.state.neonize_client.is_logged_in:
-            raise HTTPException(
-                status_code=409,
-                detail=(
-                    "A saved WhatsApp session exists. If it is not your account, "
-                    "set NEONIZE_DB_PATH to a new filename in Render and restart."
-                ),
-            )
-        connect_task = application.state.neonize_connect_task
+        runtime = await runtime_for(current_user_id(request))
+        if runtime.client.is_logged_in:
+            raise HTTPException(status_code=409, detail="Your account already has a saved WhatsApp session")
+        connect_task = runtime.connect_task
         if connect_task is not None and not connect_task.done():
             raise HTTPException(status_code=409, detail="A pairing session is already in progress")
-        await connect_whatsapp(application)
+        await connect_whatsapp(runtime)
         return {"status": "started"}
 
     @application.post("/ui/pair-code")
@@ -782,15 +897,12 @@ def create_app(
             phone = normalize_phone(phone_value)
         except ValueError as error:
             raise HTTPException(status_code=422, detail=str(error)) from None
-        client = application.state.neonize_client
-        connect_task = application.state.neonize_connect_task
+        runtime = await runtime_for(current_user_id(request))
+        client = runtime.client
+        connect_task = runtime.connect_task
         if client.is_logged_in:
             raise HTTPException(
-                status_code=409,
-                detail=(
-                    "A saved WhatsApp session exists. If it is not your account, "
-                    "set NEONIZE_DB_PATH to a new filename in Render and restart."
-                ),
+                status_code=409, detail="Your account already has a saved WhatsApp session"
             )
         if connect_task is not None and not connect_task.done():
             raise HTTPException(status_code=409, detail="A pairing session is already in progress")
@@ -801,15 +913,15 @@ def create_app(
             raise HTTPException(
                 status_code=502, detail="Neonize could not create a pairing code"
             ) from None
-        application.state.pairing_code = code
-        record_console_event(application, "Phone pairing code generated")
-        await connect_whatsapp(application)
+        runtime.pairing_code = code
+        await connect_whatsapp(runtime)
         return {"pairing_code": code}
 
     @application.post("/ui/contacts")
     async def save_contact(request: Request) -> dict[str, str]:
         csrf = require_dashboard_session(request)
         check_csrf(request, csrf)
+        user_id = current_user_id(request)
         try:
             payload = await request.json()
         except ValueError:
@@ -838,10 +950,13 @@ def create_app(
         except ValueError as error:
             raise HTTPException(status_code=422, detail=str(error)) from None
         now = datetime.now(timezone.utc)
+        contact_id = f"{user_id}:{recipient}"
         application.state.database["contacts"].update_one(
-            {"_id": recipient},
+            {"_id": contact_id, "user_id": user_id},
             {
                 "$set": {
+                    "user_id": user_id,
+                    "phone": recipient,
                     "opted_in": True,
                     "name": name.strip(),
                     "consent_note": note.strip(),
@@ -858,6 +973,7 @@ def create_app(
     async def opt_out_contact(request: Request) -> dict[str, str]:
         csrf = require_dashboard_session(request)
         check_csrf(request, csrf)
+        user_id = current_user_id(request)
         try:
             payload = await request.json()
         except ValueError:
@@ -871,7 +987,11 @@ def create_app(
             raise HTTPException(status_code=422, detail=str(error)) from None
         now = datetime.now(timezone.utc)
         result = application.state.database["contacts"].update_one(
-            {"_id": recipient, "opted_in": True},
+            {
+                "_id": f"{user_id}:{recipient}",
+                "user_id": user_id,
+                "opted_in": True,
+            },
             {"$set": {"opted_in": False, "opted_out_at": now, "updated_at": now}},
         )
         if not result.matched_count:
@@ -882,6 +1002,7 @@ def create_app(
     async def send_message(request: Request) -> dict[str, Any]:
         csrf = require_dashboard_session(request)
         check_csrf(request, csrf)
+        user_id = current_user_id(request)
         try:
             payload = await request.json()
         except ValueError:
@@ -897,7 +1018,8 @@ def create_app(
             raise HTTPException(status_code=422, detail="Message text is required")
         if len(message) > MAX_MESSAGE_LENGTH:
             raise HTTPException(status_code=422, detail="Message must be 4096 characters or fewer")
-        result = await deliver_message(application, recipient, message)
+        runtime = await runtime_for(user_id)
+        result = await deliver_message(application, runtime, recipient, message)
         message_id = getattr(result, "ID", None)
         return {"status": "sent", "message_id": message_id}
 

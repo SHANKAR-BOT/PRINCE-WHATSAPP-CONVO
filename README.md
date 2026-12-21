@@ -10,7 +10,8 @@ and consent records.
 
 ## What works
 
-- Sign in to a responsive dashboard with `API_TOKEN`.
+- Create an account or sign in to the shared dashboard. Usernames, saved
+  recipients, message queues, and WhatsApp sessions are isolated per account.
 - Connect using a QR code on another phone, or request a phone pairing code
   when linking from the same phone.
 - Configure one recipient, their saved name and opt-in record, message interval,
@@ -29,9 +30,9 @@ WhatsApp's linked-device protocol; it is not Meta's official Cloud API.
 
 ## Run locally
 
-1. Copy `.env.example` to `.env` and set MongoDB plus a strong dashboard token.
-   `NEONIZE_DB_PATH` defaults to `neonize.db`; keep that file private because
-   it contains the linked-device session.
+1. Copy `.env.example` to `.env` and set MongoDB plus a strong session secret.
+   `NEONIZE_DB_PATH` defaults to `neonize.db`; per-user linked-device sessions
+   are stored in the adjacent `neonize-sessions` directory.
 2. Generate `API_TOKEN` with
    `python -c "import secrets; print(secrets.token_urlsafe(48))"`.
 3. Install and start:
@@ -45,33 +46,34 @@ WhatsApp's linked-device protocol; it is not Meta's official Cloud API.
    ```
 
 Open `https://localhost:8000` through a local HTTPS proxy, or deploy behind
-Render's HTTPS endpoint. The signed dashboard cookie is HTTPS-only. Sign in,
-then pair WhatsApp and save a message configuration in the dashboard.
+Render's HTTPS endpoint. The signed dashboard cookie is HTTPS-only. Create a
+username and password, then pair WhatsApp and save a message configuration.
+Account creation is open and currently has no email verification or password
+reset flow, so users should keep their login credentials safe.
 
 ## Deploy on Render
 
 Use **New > Blueprint** and select this repository. `render.yaml` configures an
-always-on Starter Web Service, a persistent disk for Neonize's session, and a
-generated dashboard token. Set these Render environment variables:
+always-on Starter Web Service, a persistent disk for Neonize sessions, and a
+generated cookie-signing secret. Set these Render environment variables:
 
 - `MONGO_URI` (required): your MongoDB connection string, reachable from Render.
-- `API_TOKEN` (Blueprint-generated): dashboard login token; for manual setup,
-  use a random value of at least 32 characters.
+- `API_TOKEN` (Blueprint-generated): session-cookie signing secret; for manual
+  setup, use a random value of at least 32 characters. Users create their own
+  dashboard accounts and do not share this secret.
 - `MONGO_DB_NAME` (optional): defaults to `whatsapp_convo`.
-- `NEONIZE_DB_PATH` (Blueprint-configured): `/var/data/neonize.db`; retain the
-  Blueprint's persistent disk so the linked WhatsApp session survives deploys.
+- `NEONIZE_DB_PATH` (Blueprint-configured): `/var/data/neonize.db`; the app
+  creates one separate session database per user under
+  `/var/data/neonize-sessions/`.
 
 For manual setup, create a persistent disk mounted at `/var/data` and set
 `NEONIZE_DB_PATH=/var/data/neonize.db`. Queue settings and progress are stored
 in MongoDB, so keep that database available across service restarts.
-The queue runner is intended for one Render web-service instance; multiple
-instances could send duplicates.
 
-The persistent disk retains any previously linked WhatsApp session across
-deploys. A deploy by itself does not link an account. If the dashboard reports
-an account is already linked unexpectedly, check that `NEONIZE_DB_PATH` does
-not point to a database from an earlier session; changing it to a new filename
-on the mounted disk starts with a fresh Neonize session.
+The persistent disk retains each user's linked WhatsApp session across
+deploys. A deploy by itself does not link an account. Keep one Render web
+service instance: WhatsApp clients are held by the app process, and multiple
+instances can cause session conflicts or duplicate queue sending.
 
 For manual service setup, use:
 
