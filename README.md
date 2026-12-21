@@ -1,31 +1,29 @@
 # Prince WhatsApp Convo (Python)
 
-A small, consent-first WhatsApp messaging service using Meta's official WhatsApp
-Cloud API. It does not automate WhatsApp Web, pair personal accounts by QR, send
-to groups, or run message loops/broadcasts.
+A consent-first dashboard for Meta's official WhatsApp Cloud API. It does not
+use WhatsApp Web, QR pairing, an inbound webhook, automatic replies, groups, or
+message loops.
 
-## What it does
+## What works without a webhook
 
-- Verifies Meta webhook challenges and `X-Hub-Signature-256` signatures.
-- Persists explicit `START`/`STOP` consent and inbound-message timestamps in
-  MongoDB, so consent and the 24-hour service window survive restarts.
-- Processes each inbound WhatsApp message once using its message ID.
-- Offers an authenticated, one-recipient send endpoint. A recipient must have
-  explicitly opted in with `START`, must not have opted out with `STOP`, and
-  must have messaged within the previous 24 hours.
+- Sign in to a responsive dashboard with `API_TOKEN`.
+- Save and revoke a contact's explicit opt-in in MongoDB.
+- Send a single Meta-approved WhatsApp template to a contact who has opted in.
+- Keep consent records through application restarts.
 
-No QR or WhatsApp Web session is stored. Configure an official Cloud API phone
-number and Meta access token instead.
+Without a webhook, incoming messages and recipients' `STOP` replies cannot be
+received automatically. Record consent only after the person has opted in, and
+revoke it promptly if they opt out through another channel. Free-form messages
+and inbound auto-replies are not available in this no-webhook mode. Template
+names and languages must already be approved/configured in Meta.
 
-## Configure
+## Run locally
 
-1. Create a Meta WhatsApp Cloud API app and configure its webhook URL as
-   `https://YOUR_HOST/webhook`.
-2. Subscribe the app to the `messages` webhook field.
-3. Copy `.env.example` to `.env` and set each value. Use the Graph API version
-   supported by your Meta app. `API_TOKEN` is a separate, strong secret for
-   protecting the manual send endpoint.
-4. Start the service:
+1. Copy `.env.example` to `.env` and set MongoDB Atlas/local MongoDB plus the
+   Meta Cloud API credentials.
+2. Generate `API_TOKEN` with
+   `python -c "import secrets; print(secrets.token_urlsafe(48))"`.
+3. Install and start:
 
    ```sh
    python -m venv .venv
@@ -35,34 +33,24 @@ number and Meta access token instead.
    uvicorn app.main:app --host 0.0.0.0 --port 8000
    ```
 
-The MongoDB user should have access only to the configured database. Keep
-`.env` and API credentials out of source control.
+Open `https://localhost:8000` through a local HTTPS proxy, or deploy behind
+Render's HTTPS endpoint. The signed dashboard cookie is HTTPS-only.
 
-## Consent and messaging
+## Deploy on Render
 
-Contacts opt in by sending `START` to the configured WhatsApp number and opt
-out by sending `STOP`. `HELP` does not change consent. The service does not
-automatically reply to ordinary inbound messages.
+Use **New > Blueprint** and select this repository. `render.yaml` configures an
+always-on Starter Web Service and generates a strong dashboard token. Add
+`MONGO_URI`, `META_ACCESS_TOKEN`, and `WHATSAPP_PHONE_NUMBER_ID` in the Render
+service environment. The MongoDB database must be reachable from Render.
 
-Send one message to an opted-in contact inside the 24-hour service window:
+For manual setup, use:
 
-```sh
-curl -X POST http://localhost:8000/messages \
-  -H "Authorization: Bearer $API_TOKEN" \
-  -H "Content-Type: application/json" \
-  -d '{"to":"+15551234567","text":"Your requested update is ready."}'
-```
+- Build command: `pip install -r requirements.txt`
+- Start command: `uvicorn app.main:app --host 0.0.0.0 --port $PORT`
+- Instance: always-on paid instance (free instances may sleep)
 
-The recipient must have sent `START` and a recent inbound message. Outside the
-24-hour window, use Meta-approved message templates through a separately
-implemented, consent-checked workflow.
-
-## Endpoints
-
-- `GET /health` — process health.
-- `GET /webhook` — Meta webhook verification.
-- `POST /webhook` — signed inbound webhook events.
-- `POST /messages` — authenticated single-recipient text send.
+The app's `/health` endpoint can be used as the health check. Keep secrets in
+Render environment variables, never in the repository.
 
 ## Tests
 
