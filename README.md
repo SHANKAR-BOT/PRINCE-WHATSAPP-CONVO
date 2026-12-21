@@ -11,30 +11,21 @@ and consent records.
 ## What works
 
 - Sign in to a responsive dashboard with `API_TOKEN`.
-- Pair and reconnect a WhatsApp account with Neonize using either a QR code or
-  the phone-number pairing code.
-- Select a calling code (India +91 by default) for contacts, messages, and pairing.
-- Load editable text from the three allowlisted GitHub raw files, or enter custom
-  text; a send action delivers one message at a time.
-- Save a sequential shayari queue from a GitHub raw file. Each non-empty line is
-  sent individually to one opted-in contact at a user-selected
-  interval; queue progress and running/stopped state are stored in MongoDB.
+- Connect using a QR code on another phone, or request a phone pairing code
+  when linking from the same phone.
+- Configure one recipient, their saved name and opt-in record, message interval,
+  and send-once or repeat mode from one simple form.
+- Load messages from an allowlisted GitHub text file or enter custom messages,
+  one per line. Save the configuration and queue progress in MongoDB.
+  Each non-empty line is sent individually to the opted-in recipient.
   A running queue resumes after a Render restart, while a stopped queue stays
   stopped until resumed from the dashboard. Choose **Repeat continuously**
   to loop through the selected lines until you stop the queue.
-- Monitor service uptime, successful sends this run, connection state, and a
-  privacy-safe live activity console.
-- Save and revoke a contact's explicit opt-in in MongoDB.
-- Save a recipient name with the contact; the name is prefixed to each direct
-  or scheduled message.
-- View joined WhatsApp group names and JIDs from the connected account.
+- The saved recipient name is prefixed to each scheduled message.
 
-Only add contacts after they have clearly agreed to receive messages. Revoke
-consent promptly when a person opts out. This application does not implement
-automatic replies, group messaging, or recipient broadcasts. Group JIDs are
-displayed for reference only. A saved queue sends sequentially only to its
-selected, explicitly opted-in contact. Neonize uses WhatsApp's linked-device
-protocol; it is not Meta's official Cloud API.
+Only send messages to people who have explicitly agreed to receive them. The
+queue sends sequentially only to the one saved recipient. Neonize uses
+WhatsApp's linked-device protocol; it is not Meta's official Cloud API.
 
 ## Run locally
 
@@ -55,9 +46,7 @@ protocol; it is not Meta's official Cloud API.
 
 Open `https://localhost:8000` through a local HTTPS proxy, or deploy behind
 Render's HTTPS endpoint. The signed dashboard cookie is HTTPS-only. Sign in,
-then scan the QR code in WhatsApp under **Linked devices**, or enter your
-WhatsApp number to request a pairing code and choose **Link with phone number
-instead** under **Linked devices**.
+then pair WhatsApp and save a message configuration in the dashboard.
 
 ## Deploy on Render
 
