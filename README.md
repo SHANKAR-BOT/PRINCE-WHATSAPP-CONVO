@@ -3,9 +3,10 @@
 A consent-first dashboard that connects to WhatsApp using Neonize. Start QR
 pairing from the dashboard or request a phone pairing code. The dashboard
 considers an account connected only when Neonize reports both an active
-connection and a logged-in account; opening a network connection alone does
-not mean WhatsApp has been linked. The linked-device session is stored in
-Neonize's database, separate from the MongoDB contact and consent records.
+authenticated `Connected` event and a logged-in account; opening a network
+connection alone does not mean WhatsApp has been linked. The linked-device
+session is stored in Neonize's database, separate from the MongoDB contact
+and consent records.
 
 ## What works
 

@@ -193,7 +193,10 @@ def create_app(
                 detail="Personalized message must be 4096 characters or fewer",
             )
         client = application.state.neonize_client
-        if not client.is_connected or not client.is_logged_in:
+        if (
+            not application.state.whatsapp_connected
+            or not client.is_logged_in
+        ):
             raise HTTPException(status_code=503, detail="WhatsApp is not connected")
         try:
             result = await client.send_message(recipient, personalized_message)
@@ -214,7 +217,7 @@ def create_app(
                     config
                     and config.get("enabled")
                     and config.get("next_index", 0) < len(config.get("messages", []))
-                    and application.state.neonize_client.is_connected
+                    and application.state.whatsapp_connected
                     and application.state.neonize_client.is_logged_in
                 ):
                     now = datetime.now(timezone.utc)
@@ -316,9 +319,17 @@ def create_app(
             )
         else:
             application.state.neonize_client = neonize_client
+        from neonize.aioze.events import (
+            ConnectedEv,
+            DisconnectedEv,
+            LoggedOutEv,
+            StreamReplacedEv,
+        )
+
         application.state.qr_code = None
         application.state.pairing_code = None
         application.state.neonize_connect_task = None
+        application.state.whatsapp_connected = False
         application.state.started_monotonic = time.monotonic()
         application.state.messages_sent = 0
         application.state.console_events = []
@@ -344,8 +355,24 @@ def create_app(
             if connected:
                 application.state.pairing_code = None
 
+        async def on_whatsapp_connected(_client: Any, _event: Any) -> None:
+            application.state.whatsapp_connected = True
+
+        async def on_whatsapp_disconnected(_client: Any, _event: Any) -> None:
+            application.state.whatsapp_connected = False
+
         application.state.neonize_client.qr(save_qr)
         application.state.neonize_client.paircode(update_pairing_code)
+        application.state.neonize_client.event(ConnectedEv)(on_whatsapp_connected)
+        application.state.neonize_client.event(DisconnectedEv)(
+            on_whatsapp_disconnected
+        )
+        application.state.neonize_client.event(StreamReplacedEv)(
+            on_whatsapp_disconnected
+        )
+        application.state.neonize_client.event(LoggedOutEv)(
+            on_whatsapp_disconnected
+        )
 
         try:
             if application.state.neonize_client.is_logged_in:
@@ -454,7 +481,10 @@ def create_app(
     async def joined_groups(request: Request) -> dict[str, Any]:
         require_dashboard_session(request)
         client = application.state.neonize_client
-        if not client.is_connected or not client.is_logged_in:
+        if (
+            not application.state.whatsapp_connected
+            or not client.is_logged_in
+        ):
             raise HTTPException(status_code=503, detail="WhatsApp is not connected")
         try:
             joined = await client.get_joined_groups()
@@ -680,7 +710,7 @@ def create_app(
         require_dashboard_session(request)
         client = application.state.neonize_client
         linked = bool(client.is_logged_in)
-        connected = linked and bool(client.is_connected)
+        connected = linked and application.state.whatsapp_connected
         connect_task = application.state.neonize_connect_task
         pairing = not linked and (
             application.state.qr_code is not None
