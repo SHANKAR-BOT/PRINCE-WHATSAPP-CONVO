@@ -341,6 +341,65 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual(progress["next_index"], 2)
         self.assertFalse(progress["enabled"])
 
+    def test_looping_queue_restarts_after_last_line_and_stops_on_request(self):
+        self.client.post(
+            "/ui/contacts",
+            headers=self.headers,
+            json={
+                "to": "+15551234567",
+                "consent_note": "User opted in through signup form",
+                "confirmed": True,
+            },
+        )
+        saved = self.client.post(
+            "/ui/message-configuration",
+            headers=self.headers,
+            json={
+                "bank": "capital",
+                "to": "+15551234567",
+                "interval_seconds": 1,
+                "loop": True,
+                "messages": ["First shayari", "Second shayari"],
+            },
+        )
+        self.assertEqual(saved.status_code, 200)
+        self.assertTrue(saved.json()["loop"])
+        self.assertEqual(
+            self.client.post(
+                "/ui/message-configuration/start", headers=self.headers, json={}
+            ).status_code,
+            200,
+        )
+
+        deadline = time.monotonic() + 5
+        while len(self.whatsapp_client.sent_messages) < 3 and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertEqual(
+            self.whatsapp_client.sent_messages,
+            [
+                ("15551234567", "First shayari"),
+                ("15551234567", "Second shayari"),
+                ("15551234567", "First shayari"),
+            ],
+        )
+        progress = self.database["message_configurations"].find_one(
+            {"_id": "active"}
+        )
+        self.assertTrue(progress["enabled"])
+        self.assertEqual(progress["cycles_completed"], 1)
+        self.assertEqual(progress["next_index"], 1)
+
+        stopped = self.client.post(
+            "/ui/message-configuration/stop", headers=self.headers, json={}
+        )
+        self.assertEqual(stopped.status_code, 200)
+        time.sleep(1.1)
+        self.assertEqual(len(self.whatsapp_client.sent_messages), 3)
+        progress = self.database["message_configurations"].find_one(
+            {"_id": "active"}
+        )
+        self.assertFalse(progress["enabled"])
+
     def test_send_requires_active_neonize_connection(self):
         self.whatsapp_client.connected = False
         self.client.post(
