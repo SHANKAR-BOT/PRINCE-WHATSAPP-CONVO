@@ -1,9 +1,11 @@
 # Prince Malhotra WhatsApp Control Center
 
-A consent-first dashboard that connects to WhatsApp using Neonize. The first
-startup displays a QR code; scan it from WhatsApp's **Linked devices** screen.
-The linked-device session is stored in Neonize's database, separate from the
-MongoDB contact and consent records.
+A consent-first dashboard that connects to WhatsApp using Neonize. Start QR
+pairing from the dashboard or request a phone pairing code. The dashboard
+considers an account connected only when Neonize reports both an active
+connection and a logged-in account; opening a network connection alone does
+not mean WhatsApp has been linked. The linked-device session is stored in
+Neonize's database, separate from the MongoDB contact and consent records.
 
 ## What works
 
@@ -74,6 +76,12 @@ For manual setup, create a persistent disk mounted at `/var/data` and set
 in MongoDB, so keep that database available across service restarts.
 The queue runner is intended for one Render web-service instance; multiple
 instances could send duplicates.
+
+The persistent disk retains any previously linked WhatsApp session across
+deploys. A deploy by itself does not link an account. If the dashboard reports
+an account is already linked unexpectedly, check that `NEONIZE_DB_PATH` does
+not point to a database from an earlier session; changing it to a new filename
+on the mounted disk starts with a fresh Neonize session.
 
 For manual service setup, use:
 

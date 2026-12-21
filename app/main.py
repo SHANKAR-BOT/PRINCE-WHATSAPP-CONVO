@@ -79,7 +79,7 @@ async function loadScheduleConfiguration(){try{const d=await api('/ui/message-co
 function updateScheduleStatus(schedule){const configured=schedule.configured,total=schedule.total||0,position=schedule.position||0,looping=schedule.loop&&configured;const progress=looping?`Cycle ${(schedule.cycles_completed||0)+1} · ${position} of ${total} sent`:`${position} of ${total} messages sent`;$('#schedule-progress').textContent=configured?`${schedule.enabled?'Running':'Stopped'} · ${progress}${schedule.last_error?' · '+schedule.last_error:''}`:'No saved configuration';$('#schedule-progress').className='notice'+(schedule.last_error?' error':'');$('#schedule-start').disabled=!configured||schedule.enabled||(!looping&&position>=total);$('#schedule-start').textContent=position||schedule.cycles_completed?'Resume':'Start';$('#schedule-stop').disabled=!configured||!schedule.enabled}
 function show(logged,csrf){document.body.dataset.csrf=csrf||'';$('#login-view').classList.toggle('hidden',logged);$('#app-view').classList.toggle('hidden',!logged);$('#logout').classList.toggle('hidden',!logged);if(logged){loadContacts();loadStatus();loadScheduleConfiguration();loadGroups()}}
 function renderConsole(events){const box=$('#console-lines');box.replaceChildren();if(!events.length){const empty=document.createElement('div');empty.className='console-empty';empty.textContent='Waiting for activity…';box.append(empty);return}for(const event of events){const row=document.createElement('div'),stamp=document.createElement('span'),message=document.createElement('span');row.className='console-line';stamp.className='console-time';stamp.textContent=new Date(event.at).toLocaleTimeString();message.textContent=event.message;row.append(stamp,message);box.append(row)}box.scrollTop=box.scrollHeight}
-async function loadStatus(){try{const d=await api('/ui/status'),uptime=formatUptime(d.uptime_seconds);$('#connection-status').textContent=d.error||(d.connected?'WhatsApp connected':'Choose a pairing method');$('#connection-status').className='notice '+(d.connected?'good':d.error?'error':'');$('#connection-help').textContent=d.error?'Check the server logs and restart the service.':d.connected?'Your WhatsApp account is linked.':'Use QR with another phone, or generate a code to link this phone.';$('#pairing-qr').src=d.qr_code||'';$('#pairing-qr').classList.toggle('hidden',d.connected||!d.qr_code);$('#pairing-code').textContent=d.pairing_code||'';$('#pairing-code').classList.toggle('hidden',d.connected||!d.pairing_code);$('#pair-code-form').classList.toggle('hidden',d.connected);$('#start-qr').classList.toggle('hidden',d.connected);$('#uptime').textContent=uptime.main;$('#uptime-detail').textContent=uptime.detail;$('#sent-count').textContent=Number(d.messages_sent||0).toLocaleString();$('#connection-label').textContent=d.connected?'Connected':'Offline';$('#connection-dot').classList.toggle('on',d.connected);updateScheduleStatus(d.schedule);renderConsole(d.console_events||[])}catch(e){notice($('#connection-status'),e.message,true)}}
+async function loadStatus(){try{const d=await api('/ui/status'),uptime=formatUptime(d.uptime_seconds),connected=d.connected,linked=d.linked,pairing=d.pairing;$('#connection-status').textContent=d.error||(connected?'WhatsApp connected':linked?'WhatsApp account linked; reconnecting':d.qr_code?'Scan this QR code with WhatsApp':d.pairing_code?'Enter the pairing code in WhatsApp':pairing?'WhatsApp pairing is starting…':'Not linked — choose QR or phone pairing');$('#connection-status').className='notice '+(connected?'good':d.error?'error':'');$('#connection-help').textContent=d.error?'Check the server logs and restart the service.':linked?'This WhatsApp account is linked; the service will reconnect automatically.':pairing?'A pairing session is active. Complete it in WhatsApp.':'Link your WhatsApp account with a QR code or phone pairing code.';$('#pairing-qr').src=d.qr_code||'';$('#pairing-qr').classList.toggle('hidden',linked||!d.qr_code);$('#pairing-code').textContent=d.pairing_code||'';$('#pairing-code').classList.toggle('hidden',linked||!d.pairing_code);$('#pair-code-form').classList.toggle('hidden',linked||pairing);$('#start-qr').classList.toggle('hidden',linked||pairing);$('#uptime').textContent=uptime.main;$('#uptime-detail').textContent=uptime.detail;$('#sent-count').textContent=Number(d.messages_sent||0).toLocaleString();$('#connection-label').textContent=connected?'Connected':linked?'Reconnecting':pairing?'Pairing':'Not linked';$('#connection-dot').classList.toggle('on',connected);updateScheduleStatus(d.schedule);renderConsole(d.console_events||[])}catch(e){notice($('#connection-status'),e.message,true)}}
 async function loadContacts(){const box=$('#contacts');try{const d=await api('/ui/state');box.replaceChildren();if(!d.contacts.length){box.innerHTML='<div class="empty">No contacts saved yet. Add an opted-in contact above.</div>';return}for(const c of d.contacts){const item=document.createElement('div');item.className='contact';const info=document.createElement('div'),name=document.createElement('strong'),meta=document.createElement('small');name.textContent=(c.name?c.name+' · ':'')+'+'+c.phone;meta.textContent=(c.opted_in?'Opted in':'Opted out')+' · '+(c.consent_note||'No note');info.append(name,meta);item.append(info);if(c.opted_in){const b=document.createElement('button');b.className='danger';b.textContent='Revoke consent';b.onclick=async()=>{if(!confirm('Revoke consent for this number?'))return;try{await api('/ui/contacts/opt-out',{to:'+'+c.phone});await loadContacts()}catch(e){notice($('#list-notice'),e.message,true)}};item.append(b)}box.append(item)}}catch(e){notice($('#list-notice'),e.message,true)}}
 async function loadGroups(){const box=$('#groups');try{const d=await api('/ui/groups');box.replaceChildren();if(!d.groups.length){box.innerHTML='<div class="empty">No joined groups found.</div>';return}for(const group of d.groups){const item=document.createElement('div'),info=document.createElement('div'),name=document.createElement('strong'),jid=document.createElement('small');item.className='contact';name.textContent=group.name||'Unnamed group';jid.textContent=group.jid;info.append(name,jid);item.append(info);box.append(item)}notice($('#groups-notice'),d.groups.length+' group(s) loaded.')}catch(e){notice($('#groups-notice'),e.message,true)}}
 $('#login-form').onsubmit=async e=>{e.preventDefault();try{const d=await api('/ui/login',{token:$('#token').value});$('#token').value='';show(true,d.csrf)}catch(x){notice($('#login-notice'),x.message,true)}};
@@ -193,7 +193,7 @@ def create_app(
                 detail="Personalized message must be 4096 characters or fewer",
             )
         client = application.state.neonize_client
-        if not client.is_connected:
+        if not client.is_connected or not client.is_logged_in:
             raise HTTPException(status_code=503, detail="WhatsApp is not connected")
         try:
             result = await client.send_message(recipient, personalized_message)
@@ -215,6 +215,7 @@ def create_app(
                     and config.get("enabled")
                     and config.get("next_index", 0) < len(config.get("messages", []))
                     and application.state.neonize_client.is_connected
+                    and application.state.neonize_client.is_logged_in
                 ):
                     now = datetime.now(timezone.utc)
                     next_send_at = config.get("next_send_at") or now
@@ -334,6 +335,7 @@ def create_app(
             segno.make_qr(qr_data).save(image, kind="png", scale=5)
             encoded = base64.b64encode(image.getvalue()).decode("ascii")
             application.state.qr_code = f"data:image/png;base64,{encoded}"
+            application.state.pairing_code = None
             record_console_event(application, "WhatsApp pairing QR is ready")
 
         async def update_pairing_code(
@@ -452,7 +454,7 @@ def create_app(
     async def joined_groups(request: Request) -> dict[str, Any]:
         require_dashboard_session(request)
         client = application.state.neonize_client
-        if not client.is_connected:
+        if not client.is_connected or not client.is_logged_in:
             raise HTTPException(status_code=503, detail="WhatsApp is not connected")
         try:
             joined = await client.get_joined_groups()
@@ -677,14 +679,20 @@ def create_app(
     def whatsapp_status(request: Request) -> dict[str, Any]:
         require_dashboard_session(request)
         client = application.state.neonize_client
-        connected = bool(client.is_connected)
+        linked = bool(client.is_logged_in)
+        connected = linked and bool(client.is_connected)
+        connect_task = application.state.neonize_connect_task
+        pairing = not linked and (
+            application.state.qr_code is not None
+            or application.state.pairing_code is not None
+            or connect_task is not None and not connect_task.done()
+        )
         if connected != application.state.last_connected:
             record_console_event(
                 application,
                 "WhatsApp connected" if connected else "WhatsApp disconnected",
             )
             application.state.last_connected = connected
-        connect_task = application.state.neonize_connect_task
         if connect_task is not None and connect_task.done():
             try:
                 connect_task.result()
@@ -695,6 +703,8 @@ def create_app(
                     application.state.connection_error_logged = True
                 return {
                     "connected": False,
+                    "linked": linked,
+                    "pairing": False,
                     "qr_code": None,
                     "pairing_code": None,
                     "error": "WhatsApp connection failed",
@@ -707,8 +717,10 @@ def create_app(
                 }
         return {
             "connected": connected,
-            "qr_code": None if connected else application.state.qr_code,
-            "pairing_code": None if connected else application.state.pairing_code,
+            "linked": linked,
+            "pairing": pairing,
+            "qr_code": None if linked else application.state.qr_code,
+            "pairing_code": None if linked else application.state.pairing_code,
             "error": None,
             "uptime_seconds": int(
                 time.monotonic() - application.state.started_monotonic
@@ -722,8 +734,11 @@ def create_app(
     async def start_qr_pairing(request: Request) -> dict[str, str]:
         csrf = require_dashboard_session(request)
         check_csrf(request, csrf)
-        if application.state.neonize_client.is_connected:
+        if application.state.neonize_client.is_logged_in:
             raise HTTPException(status_code=409, detail="WhatsApp is already connected")
+        connect_task = application.state.neonize_connect_task
+        if connect_task is not None and not connect_task.done():
+            raise HTTPException(status_code=409, detail="A pairing session is already in progress")
         await connect_whatsapp(application)
         return {"status": "started"}
 
@@ -744,10 +759,10 @@ def create_app(
             raise HTTPException(status_code=422, detail=str(error)) from None
         client = application.state.neonize_client
         connect_task = application.state.neonize_connect_task
-        if client.is_connected or (
-            connect_task is not None and not connect_task.done()
-        ):
+        if client.is_logged_in:
             raise HTTPException(status_code=409, detail="WhatsApp is already connected")
+        if connect_task is not None and not connect_task.done():
+            raise HTTPException(status_code=409, detail="A pairing session is already in progress")
         try:
             code = await client.PairPhone(phone, True)
         except NeonizeError:
