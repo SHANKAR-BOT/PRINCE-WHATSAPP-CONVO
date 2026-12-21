@@ -5,8 +5,8 @@ pairing from the dashboard or request a phone pairing code. The dashboard
 considers an account connected only when Neonize reports both an active
 authenticated `Connected` event and a logged-in account; opening a network
 connection alone does not mean WhatsApp has been linked. The linked-device
-session is stored in Neonize's database, separate from the MongoDB contact
-and consent records.
+session uses Neonize's local database and is backed up per user to MongoDB
+GridFS so it can be restored after a restart.
 
 ## What works
 
@@ -63,14 +63,19 @@ cookie-signing secret. Set these Render environment variables:
   dashboard accounts and do not share this secret.
 - `MONGO_DB_NAME` (optional): defaults to `whatsapp_convo`.
 - `NEONIZE_DB_PATH` (Blueprint-configured): `/tmp/neonize.db`; the app creates
-  one separate session database per user under `/tmp/neonize-sessions/`.
+  one separate local session database per user under `/tmp/neonize-sessions/`.
 
 The Free plan does not support persistent disks and may spin down after
-inactivity. Temporary files are lost on restarts, spin-downs, and deploys, so
-users may need to pair WhatsApp again afterward. Queue settings and progress
-are stored in MongoDB, but WhatsApp login sessions are not. The app
-automatically falls back to temporary storage when its configured session
-directory is not writable and shows a warning in the dashboard.
+inactivity. WhatsApp login sessions are backed up to MongoDB GridFS and
+restored when the app starts, so pairing should survive Render restarts,
+spin-downs, and deploys. The app keeps a temporary local copy for Neonize and
+syncs it to MongoDB after pairing, periodically, and at shutdown. Keep the
+MongoDB database available and grant it read/write access, including GridFS
+collections. Session files contain linked-device credentials; protect access
+to the MongoDB database and its connection string.
+
+Queue settings and progress are also stored in MongoDB. The app falls back to
+temporary local storage when the configured session directory is not writable.
 
 Keep one Render web service instance: WhatsApp clients are held by the app
 process, and multiple instances can cause session conflicts or duplicate queue
@@ -84,4 +89,4 @@ For manual service setup, use:
 - `NEONIZE_DB_PATH`: `/tmp/neonize.db`
 
 The app's `/health` endpoint can be used as the health check. Keep secrets and
-the Neonize session database private.
+MongoDB access private.

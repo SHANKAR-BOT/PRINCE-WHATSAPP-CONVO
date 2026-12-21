@@ -10,6 +10,8 @@ import logging
 import os
 import re
 import secrets
+import shutil
+import sqlite3
 import tempfile
 import time
 import uuid
@@ -21,6 +23,7 @@ from typing import Any, Awaitable, Callable
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse
+from gridfs import GridFSBucket
 from neonize.exc import NeonizeError
 from pymongo import MongoClient
 from pymongo.errors import DuplicateKeyError
@@ -82,7 +85,7 @@ try{
 const d=await api('/ui/status'),connected=d.connected,linked=d.linked,pairing=d.pairing;
 $('#connection-status').textContent=d.error||(connected?'WhatsApp connected':linked?'Saved session found, but WhatsApp is not connected':d.qr_code?'Scan this QR code with WhatsApp':d.pairing_code?'Enter this pairing code in WhatsApp':pairing?'Starting pairing…':'Not connected yet. Generate a QR code or pairing code.');
 $('#connection-status').className='notice '+(connected?'good':d.error?'error':'');
-const help=d.error?'Check the Render logs for the connection error.':connected?'WhatsApp is ready. Configure and save your message queue below.':linked?'If this is not your WhatsApp account, set NEONIZE_DB_PATH in Render to a new filename, then restart the service to start fresh.':pairing?'Waiting for WhatsApp pairing details. The QR will appear here when ready.':'Use the QR with another phone, or enter the WhatsApp number for phone pairing.';
+const help=d.error?'Check the Render logs for the connection error.':connected?'WhatsApp is ready. Configure and save your message queue below.':linked?'A saved WhatsApp session belongs to this account. Wait for it to reconnect; contact the administrator if it is not yours.':pairing?'Waiting for WhatsApp pairing details. The QR will appear here when ready.':'Use the QR with another phone, or enter the WhatsApp number for phone pairing.';
 $('#connection-help').textContent=d.storage_warning?`${help} ${d.storage_warning}`:help;
 $('#pairing-qr').src=d.qr_code||'';
 $('#pairing-qr').classList.toggle('hidden',!d.qr_code);
@@ -144,7 +147,9 @@ class Settings:
 class WhatsAppRuntime:
     user_id: str
     client: Any
+    session_path: str | None = None
     storage_warning: str | None = None
+    session_backup_error: str | None = None
     qr_code: str | None = None
     pairing_code: str | None = None
     connect_task: Any | None = None
@@ -154,6 +159,7 @@ class WhatsAppRuntime:
     messages_sent: int = 0
     console_events: list[dict[str, str]] = field(default_factory=list)
     scheduler_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    session_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
 def normalize_phone(value: str) -> str:
@@ -206,6 +212,7 @@ def create_app(
     neonize_client: Any | None = None,
     neonize_client_factory: Callable[[str], Any] | None = None,
     message_bank_loader: Callable[[str], Awaitable[str]] | None = None,
+    session_store: Any | None = None,
 ) -> FastAPI:
     def record_runtime_event(runtime: WhatsAppRuntime, message: str) -> None:
         runtime.console_events.append(
@@ -215,6 +222,91 @@ def create_app(
             }
         )
         del runtime.console_events[:-50]
+
+    def restore_session_from_mongo(user_id: str, session_path: Path) -> bool:
+        bucket = application.state.session_bucket
+        if bucket is None:
+            return False
+        filename = f"{user_id}.db"
+        latest = list(
+            bucket.find({"filename": filename})
+            .sort("uploadDate", -1)
+            .limit(1)
+        )
+        if not latest:
+            return False
+        temporary_path = session_path.with_name(
+            f"{session_path.name}.{uuid.uuid4().hex}.restore"
+        )
+        try:
+            with bucket.open_download_stream(latest[0]._id) as download:
+                with temporary_path.open("wb") as target:
+                    shutil.copyfileobj(download, target)
+            if temporary_path.stat().st_size == 0:
+                raise OSError("MongoDB session backup is empty")
+            temporary_path.chmod(0o600)
+            os.replace(temporary_path, session_path)
+        finally:
+            temporary_path.unlink(missing_ok=True)
+        LOGGER.info("Restored WhatsApp session for user %s from MongoDB", user_id)
+        return True
+
+    def backup_session_to_mongo(runtime: WhatsAppRuntime) -> None:
+        bucket = application.state.session_bucket
+        if bucket is None or runtime.session_path is None:
+            return
+        session_path = Path(runtime.session_path)
+        if not session_path.is_file() or session_path.stat().st_size == 0:
+            return
+        with tempfile.TemporaryDirectory(prefix="neonize-backup-") as directory:
+            snapshot_path = Path(directory) / "session.db"
+            source = sqlite3.connect(str(session_path), timeout=10)
+            snapshot = sqlite3.connect(str(snapshot_path), timeout=10)
+            try:
+                source.backup(snapshot)
+            finally:
+                snapshot.close()
+                source.close()
+            filename = f"{runtime.user_id}.db"
+            with snapshot_path.open("rb") as snapshot_file:
+                with bucket.open_upload_stream(
+                    filename, metadata={"user_id": runtime.user_id}
+                ) as upload:
+                    shutil.copyfileobj(snapshot_file, upload)
+                    uploaded_id = upload._id
+        for previous in bucket.find({"filename": filename}):
+            if previous._id != uploaded_id:
+                bucket.delete(previous._id)
+        LOGGER.info("Backed up WhatsApp session for user %s to MongoDB", runtime.user_id)
+
+    async def persist_runtime_session(runtime: WhatsAppRuntime) -> None:
+        if application.state.session_bucket is None or runtime.session_path is None:
+            return
+        async with runtime.session_lock:
+            backup_task = asyncio.create_task(
+                asyncio.to_thread(backup_session_to_mongo, runtime)
+            )
+            try:
+                await asyncio.shield(backup_task)
+                runtime.session_backup_error = None
+            except asyncio.CancelledError:
+                await backup_task
+                raise
+            except Exception:
+                runtime.session_backup_error = (
+                    "MongoDB could not back up this WhatsApp session. Check the "
+                    "Render logs; pairing may be needed again after a restart."
+                )
+                LOGGER.exception(
+                    "Could not back up WhatsApp session for user %s",
+                    runtime.user_id,
+                )
+
+    async def session_backup_worker(application: FastAPI) -> None:
+        while True:
+            for runtime in list(application.state.runtimes.values()):
+                await persist_runtime_session(runtime)
+            await asyncio.sleep(60)
 
     async def runtime_for(user_id: str) -> WhatsAppRuntime:
         async with application.state.runtime_lock:
@@ -267,11 +359,24 @@ def create_app(
                         pass
                     else:
                         storage_warning = (
-                            "Temporary session storage is in use. WhatsApp may "
-                            "need to be paired again after a restart, spin-down, "
-                            "or redeploy."
+                            "Temporary local session storage is in use."
                         )
                 session_path = str(session_directory / f"{user_id}.db")
+                session_file = Path(session_path)
+                try:
+                    if not session_file.is_file() or session_file.stat().st_size == 0:
+                        await asyncio.to_thread(
+                            restore_session_from_mongo, user_id, session_file
+                        )
+                except Exception as error:
+                    LOGGER.exception(
+                        "Could not restore WhatsApp session for user %s",
+                        user_id,
+                    )
+                    raise HTTPException(
+                        status_code=503,
+                        detail="Could not restore your WhatsApp session from MongoDB.",
+                    ) from error
                 if neonize_client_factory is not None:
                     client = neonize_client_factory(session_path)
                 else:
@@ -281,9 +386,15 @@ def create_app(
             runtime = WhatsAppRuntime(
                 user_id=user_id,
                 client=client,
+                session_path=session_path if neonize_client is None else None,
                 storage_warning=storage_warning,
                 started_monotonic=time.monotonic(),
             )
+            if storage_warning and application.state.session_bucket is not None:
+                runtime.storage_warning = (
+                    "Render is using temporary local storage; your WhatsApp session "
+                    "is backed up in MongoDB."
+                )
             from neonize.aioze.events import (
                 ConnectedEv,
                 DisconnectedEv,
@@ -309,6 +420,7 @@ def create_app(
             async def on_connected(_client: Any, _event: Any) -> None:
                 runtime.connected = True
                 runtime.connection_error = None
+                asyncio.create_task(persist_runtime_session(runtime))
 
             async def on_disconnected(_client: Any, _event: Any) -> None:
                 runtime.connected = False
@@ -473,6 +585,14 @@ def create_app(
             client.admin.command("ping")
             application.state.mongo_client = client
             application.state.database = client[application.state.settings.mongo_db_name]
+        if session_store is not None:
+            application.state.session_bucket = session_store
+        elif hasattr(application.state.database, "client"):
+            application.state.session_bucket = GridFSBucket(
+                application.state.database, bucket_name="neonize_sessions"
+            )
+        else:
+            application.state.session_bucket = None
         application.state.database["users"].create_index("username", unique=True)
         application.state.database["contacts"].create_index(
             [("user_id", 1), ("phone", 1)]
@@ -484,12 +604,23 @@ def create_app(
         application.state.runtime_lock = asyncio.Lock()
         application.state.scheduler_lock = asyncio.Lock()
         application.state.scheduler_task = None
+        application.state.session_backup_task = None
         try:
             application.state.scheduler_task = asyncio.create_task(
                 scheduled_sender(application)
             )
+            application.state.session_backup_task = asyncio.create_task(
+                session_backup_worker(application)
+            )
             yield
         finally:
+            backup_task = application.state.session_backup_task
+            if backup_task is not None:
+                backup_task.cancel()
+                try:
+                    await backup_task
+                except asyncio.CancelledError:
+                    pass
             scheduler_task = application.state.scheduler_task
             if scheduler_task is not None:
                 scheduler_task.cancel()
@@ -498,13 +629,14 @@ def create_app(
                 except asyncio.CancelledError:
                     pass
             for runtime in application.state.runtimes.values():
-                if runtime.connect_task is not None:
-                    await runtime.client.disconnect()
                 try:
                     if runtime.connect_task is not None:
+                        await runtime.client.disconnect()
                         await runtime.connect_task
                 except NeonizeError:
                     LOGGER.exception("Neonize connection stopped with an error")
+                finally:
+                    await persist_runtime_session(runtime)
             if application.state.mongo_client is not None:
                 application.state.mongo_client.close()
 
@@ -921,7 +1053,9 @@ def create_app(
                     "qr_code": None,
                     "pairing_code": None,
                     "error": runtime.connection_error,
-                    "storage_warning": runtime.storage_warning,
+                    "storage_warning": (
+                        runtime.session_backup_error or runtime.storage_warning
+                    ),
                     "uptime_seconds": int(
                         time.monotonic() - runtime.started_monotonic
                     ),
@@ -936,7 +1070,9 @@ def create_app(
             "qr_code": None if linked else runtime.qr_code,
             "pairing_code": None if linked else runtime.pairing_code,
             "error": runtime.connection_error,
-            "storage_warning": runtime.storage_warning,
+            "storage_warning": (
+                runtime.session_backup_error or runtime.storage_warning
+            ),
             "uptime_seconds": int(
                 time.monotonic() - runtime.started_monotonic
             ),
