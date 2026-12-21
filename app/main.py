@@ -10,6 +10,7 @@ import logging
 import os
 import re
 import secrets
+import tempfile
 import time
 import uuid
 from contextlib import asynccontextmanager
@@ -76,7 +77,25 @@ async function loadScheduledBank(bank){if(bank==='custom'){scheduledMessages=[];
 async function loadScheduleConfiguration(){try{const d=await api('/ui/message-configuration');if(d.configured){$('#schedule-bank').value=d.bank;$('#schedule-phone').value='+'+d.recipient;$('#schedule-name').value=d.name;$('#schedule-consent').value=d.consent_note;$('#schedule-confirmed').checked=true;$('#schedule-interval').value=d.interval_seconds;$('#schedule-loop').value=d.loop?'loop':'once';renderScheduledMessages(d.messages);notice($('#schedule-notice'),'Saved configuration loaded.')}else{await loadScheduledBank($('#schedule-bank').value)}}catch(e){notice($('#schedule-notice'),e.message,true)}}
 function updateScheduleStatus(schedule){const configured=schedule.configured,total=schedule.total||0,position=schedule.position||0,looping=schedule.loop&&configured;const progress=looping?`Cycle ${(schedule.cycles_completed||0)+1} · ${position}/${total} sent`:`${position}/${total} messages sent`;$('#schedule-progress').textContent=configured?`${schedule.enabled?'Running':'Stopped'} · ${progress}${schedule.last_error?' · '+schedule.last_error:''}`:'Save your configuration before starting.';$('#schedule-progress').className='notice'+(schedule.last_error?' error':'');$('#schedule-start').disabled=!configured||schedule.enabled||(!looping&&position>=total);$('#schedule-stop').disabled=!schedule.enabled}
 function show(logged,csrf){document.body.dataset.csrf=csrf||'';$('#login-view').classList.toggle('hidden',logged);$('#app-view').classList.toggle('hidden',!logged);$('#logout').classList.toggle('hidden',!logged);if(logged){loadStatus();loadScheduleConfiguration()}}
-async function loadStatus(){try{const d=await api('/ui/status'),connected=d.connected,linked=d.linked,pairing=d.pairing;$('#connection-status').textContent=d.error||(connected?'WhatsApp connected':linked?'Saved session found, but WhatsApp is not connected':d.qr_code?'Scan this QR code with WhatsApp':d.pairing_code?'Enter this pairing code in WhatsApp':pairing?'Starting pairing…':'Not connected yet. Generate a QR code or pairing code.');$('#connection-status').className='notice '+(connected?'good':d.error?'error':'');$('#connection-help').textContent=d.error?'Check the Render logs for the connection error.':connected?'WhatsApp is ready. Configure and save your message queue below.':linked?'If this is not your WhatsApp account, set NEONIZE_DB_PATH in Render to a new filename, then restart the service to start fresh.':pairing?'Waiting for WhatsApp pairing details. The QR will appear here when ready.':'Use the QR with another phone, or enter the WhatsApp number for phone pairing.';$('#pairing-qr').src=d.qr_code||'';$('#pairing-qr').classList.toggle('hidden',!d.qr_code);$('#pairing-code').textContent=d.pairing_code||'';$('#pairing-code').classList.toggle('hidden',!d.pairing_code);$('#pair-code-form').classList.toggle('hidden',connected);$('#start-qr').classList.toggle('hidden',connected);$('#start-qr').disabled=pairing;$('#pair-code-form').querySelector('button').disabled=pairing;$('#queue-card').classList.toggle('hidden',!connected);updateScheduleStatus(d.schedule)}catch(e){notice($('#connection-status'),e.message,true)}}
+async function loadStatus(){
+try{
+const d=await api('/ui/status'),connected=d.connected,linked=d.linked,pairing=d.pairing;
+$('#connection-status').textContent=d.error||(connected?'WhatsApp connected':linked?'Saved session found, but WhatsApp is not connected':d.qr_code?'Scan this QR code with WhatsApp':d.pairing_code?'Enter this pairing code in WhatsApp':pairing?'Starting pairing…':'Not connected yet. Generate a QR code or pairing code.');
+$('#connection-status').className='notice '+(connected?'good':d.error?'error':'');
+const help=d.error?'Check the Render logs for the connection error.':connected?'WhatsApp is ready. Configure and save your message queue below.':linked?'If this is not your WhatsApp account, set NEONIZE_DB_PATH in Render to a new filename, then restart the service to start fresh.':pairing?'Waiting for WhatsApp pairing details. The QR will appear here when ready.':'Use the QR with another phone, or enter the WhatsApp number for phone pairing.';
+$('#connection-help').textContent=d.storage_warning?`${help} ${d.storage_warning}`:help;
+$('#pairing-qr').src=d.qr_code||'';
+$('#pairing-qr').classList.toggle('hidden',!d.qr_code);
+$('#pairing-code').textContent=d.pairing_code||'';
+$('#pairing-code').classList.toggle('hidden',!d.pairing_code);
+$('#pair-code-form').classList.toggle('hidden',connected);
+$('#start-qr').classList.toggle('hidden',connected);
+$('#start-qr').disabled=pairing;
+$('#pair-code-form').querySelector('button').disabled=pairing;
+$('#queue-card').classList.toggle('hidden',!connected);
+updateScheduleStatus(d.schedule)
+}catch(e){notice($('#connection-status'),e.message,true)}
+}
 $('#login-form').onsubmit=async e=>{e.preventDefault();const f=new FormData(e.target);try{const d=await api('/ui/login',{username:f.get('username'),password:f.get('password')});e.target.reset();show(true,d.csrf)}catch(x){notice($('#login-notice'),x.message,true)}};
 $('#show-signup').onclick=()=>{$('#signup-form').classList.toggle('hidden');notice($('#login-notice'),'')};
 $('#signup-form').onsubmit=async e=>{e.preventDefault();const f=new FormData(e.target);try{const d=await api('/ui/signup',{username:f.get('username'),password:f.get('password')});e.target.reset();show(true,d.csrf)}catch(x){notice($('#login-notice'),x.message,true)}};
@@ -125,6 +144,7 @@ class Settings:
 class WhatsAppRuntime:
     user_id: str
     client: Any
+    storage_warning: str | None = None
     qr_code: str | None = None
     pairing_code: str | None = None
     connect_task: Any | None = None
@@ -203,27 +223,54 @@ def create_app(
                 return existing
             if neonize_client is not None and not application.state.runtimes:
                 client = neonize_client
+                storage_warning = None
             else:
                 configured_path = Path(application.state.settings.neonize_db_path)
                 session_directory = configured_path.parent / (
                     f"{configured_path.stem}-sessions"
                 )
+                storage_warning = None
                 try:
                     session_directory.mkdir(parents=True, exist_ok=True)
                     session_directory.chmod(0o700)
                 except OSError:
-                    LOGGER.exception(
-                        "Cannot prepare Neonize session storage at %s",
-                        session_directory,
+                    session_directory = (
+                        Path(tempfile.gettempdir()) / "prince-neonize-sessions"
                     )
-                    raise HTTPException(
-                        status_code=503,
-                        detail=(
-                            "WhatsApp session storage is not writable under "
-                            f"{configured_path.parent}. Attach a writable Render "
-                            "persistent disk at that path, then redeploy."
-                        ),
-                    ) from None
+                    try:
+                        session_directory.mkdir(parents=True, exist_ok=True)
+                        session_directory.chmod(0o700)
+                    except OSError:
+                        LOGGER.exception(
+                            "Cannot prepare temporary Neonize session storage at %s",
+                            session_directory,
+                        )
+                        raise HTTPException(
+                            status_code=503,
+                            detail="WhatsApp session storage is unavailable.",
+                        ) from None
+                    storage_warning = (
+                        "Temporary session storage is being used because the "
+                        "configured path is not writable. WhatsApp may need to be "
+                        "paired again after a restart, spin-down, or redeploy."
+                    )
+                    LOGGER.warning(
+                        "Using temporary Neonize session storage at %s because %s is not writable",
+                        session_directory,
+                        configured_path.parent,
+                    )
+                else:
+                    temporary_root = Path(tempfile.gettempdir()).resolve()
+                    try:
+                        session_directory.resolve().relative_to(temporary_root)
+                    except ValueError:
+                        pass
+                    else:
+                        storage_warning = (
+                            "Temporary session storage is in use. WhatsApp may "
+                            "need to be paired again after a restart, spin-down, "
+                            "or redeploy."
+                        )
                 session_path = str(session_directory / f"{user_id}.db")
                 if neonize_client_factory is not None:
                     client = neonize_client_factory(session_path)
@@ -234,6 +281,7 @@ def create_app(
             runtime = WhatsAppRuntime(
                 user_id=user_id,
                 client=client,
+                storage_warning=storage_warning,
                 started_monotonic=time.monotonic(),
             )
             from neonize.aioze.events import (
@@ -873,6 +921,7 @@ def create_app(
                     "qr_code": None,
                     "pairing_code": None,
                     "error": runtime.connection_error,
+                    "storage_warning": runtime.storage_warning,
                     "uptime_seconds": int(
                         time.monotonic() - runtime.started_monotonic
                     ),
@@ -887,6 +936,7 @@ def create_app(
             "qr_code": None if linked else runtime.qr_code,
             "pairing_code": None if linked else runtime.pairing_code,
             "error": runtime.connection_error,
+            "storage_warning": runtime.storage_warning,
             "uptime_seconds": int(
                 time.monotonic() - runtime.started_monotonic
             ),

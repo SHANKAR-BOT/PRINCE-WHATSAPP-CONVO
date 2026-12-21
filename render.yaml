@@ -2,20 +2,16 @@ services:
   - type: web
     name: prince-whatsapp-convo-python
     runtime: python
-    plan: starter
+    plan: free
     buildCommand: pip install -r requirements.txt
     startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
     healthCheckPath: /health
-    disk:
-      name: neonize-session
-      mountPath: /var/data
-      sizeGB: 1
     envVars:
       - key: MONGO_URI
         sync: false
       - key: MONGO_DB_NAME
         value: whatsapp_convo
       - key: NEONIZE_DB_PATH
-        value: /var/data/neonize.db
+        value: /tmp/neonize.db
       - key: API_TOKEN
         generateValue: true

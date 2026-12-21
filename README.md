@@ -53,38 +53,35 @@ reset flow, so users should keep their login credentials safe.
 
 ## Deploy on Render
 
-Use **New > Blueprint** and select this repository. `render.yaml` configures an
-always-on Starter Web Service, a persistent disk for Neonize sessions, and a
-generated cookie-signing secret. Set these Render environment variables:
+Use **New > Blueprint** and select this repository. `render.yaml` configures a
+Free Web Service, temporary Neonize session storage, and a generated
+cookie-signing secret. Set these Render environment variables:
 
 - `MONGO_URI` (required): your MongoDB connection string, reachable from Render.
 - `API_TOKEN` (Blueprint-generated): session-cookie signing secret; for manual
   setup, use a random value of at least 32 characters. Users create their own
   dashboard accounts and do not share this secret.
 - `MONGO_DB_NAME` (optional): defaults to `whatsapp_convo`.
-- `NEONIZE_DB_PATH` (Blueprint-configured): `/var/data/neonize.db`; the app
-  creates one separate session database per user under
-  `/var/data/neonize-sessions/`.
+- `NEONIZE_DB_PATH` (Blueprint-configured): `/tmp/neonize.db`; the app creates
+  one separate session database per user under `/tmp/neonize-sessions/`.
 
-For manual setup, create a persistent disk mounted at `/var/data` and set
-`NEONIZE_DB_PATH=/var/data/neonize.db`. Queue settings and progress are stored
-in MongoDB, so keep that database available across service restarts.
-Setting `NEONIZE_DB_PATH` alone does not mount a disk. If the dashboard reports
-that session storage is not writable, attach the disk to the Render service at
-the configured directory and redeploy.
+The Free plan does not support persistent disks and may spin down after
+inactivity. Temporary files are lost on restarts, spin-downs, and deploys, so
+users may need to pair WhatsApp again afterward. Queue settings and progress
+are stored in MongoDB, but WhatsApp login sessions are not. The app
+automatically falls back to temporary storage when its configured session
+directory is not writable and shows a warning in the dashboard.
 
-The persistent disk retains each user's linked WhatsApp session across
-deploys. A deploy by itself does not link an account. Keep one Render web
-service instance: WhatsApp clients are held by the app process, and multiple
-instances can cause session conflicts or duplicate queue sending.
+Keep one Render web service instance: WhatsApp clients are held by the app
+process, and multiple instances can cause session conflicts or duplicate queue
+sending.
 
 For manual service setup, use:
 
 - Build command: `pip install -r requirements.txt`
 - Start command: `uvicorn app.main:app --host 0.0.0.0 --port $PORT`
-- Instance: always-on paid instance (free instances may sleep)
-- Persistent disk: mount at `/var/data`, and set `NEONIZE_DB_PATH` to
-  `/var/data/neonize.db`
+- Instance: Free (may sleep after inactivity)
+- `NEONIZE_DB_PATH`: `/tmp/neonize.db`
 
 The app's `/health` endpoint can be used as the health check. Keep secrets and
 the Neonize session database private.
