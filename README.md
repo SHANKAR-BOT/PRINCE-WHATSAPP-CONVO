@@ -17,7 +17,8 @@ MongoDB contact and consent records.
   sent individually to one opted-in contact at a user-selected
   interval; queue progress and running/stopped state are stored in MongoDB.
   A running queue resumes after a Render restart, while a stopped queue stays
-  stopped until resumed from the dashboard.
+  stopped until resumed from the dashboard. Choose **Repeat continuously**
+  to loop through the selected lines until you stop the queue.
 - Monitor service uptime, successful sends this run, connection state, and a
   privacy-safe live activity console.
 - Save and revoke a contact's explicit opt-in in MongoDB.
@@ -56,13 +57,22 @@ instead** under **Linked devices**.
 
 Use **New > Blueprint** and select this repository. `render.yaml` configures an
 always-on Starter Web Service, a persistent disk for Neonize's session, and a
-generated dashboard token. Add `MONGO_URI` in the Render service environment.
-The MongoDB database must be reachable from Render.
-Queue settings and progress are persisted in MongoDB, so keep that database
-available across service restarts. The dashboard queue runner is intended for
-the single Render web-service instance configured by this Blueprint.
+generated dashboard token. Set these Render environment variables:
 
-For manual setup, use:
+- `MONGO_URI` (required): your MongoDB connection string, reachable from Render.
+- `API_TOKEN` (Blueprint-generated): dashboard login token; for manual setup,
+  use a random value of at least 32 characters.
+- `MONGO_DB_NAME` (optional): defaults to `whatsapp_convo`.
+- `NEONIZE_DB_PATH` (Blueprint-configured): `/var/data/neonize.db`; retain the
+  Blueprint's persistent disk so the linked WhatsApp session survives deploys.
+
+For manual setup, create a persistent disk mounted at `/var/data` and set
+`NEONIZE_DB_PATH=/var/data/neonize.db`. Queue settings and progress are stored
+in MongoDB, so keep that database available across service restarts.
+The queue runner is intended for one Render web-service instance; multiple
+instances could send duplicates.
+
+For manual service setup, use:
 
 - Build command: `pip install -r requirements.txt`
 - Start command: `uvicorn app.main:app --host 0.0.0.0 --port $PORT`
