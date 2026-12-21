@@ -13,6 +13,11 @@ MongoDB contact and consent records.
 - Select a calling code (India +91 by default) for contacts, messages, and pairing.
 - Load editable text from the three allowlisted GitHub raw files, or enter custom
   text; a send action delivers one message at a time.
+- Save a sequential shayari queue from a GitHub raw file. Each non-empty line is
+  sent individually to one opted-in contact at a user-selected
+  interval; queue progress and running/stopped state are stored in MongoDB.
+  A running queue resumes after a Render restart, while a stopped queue stays
+  stopped until resumed from the dashboard.
 - Monitor service uptime, successful sends this run, connection state, and a
   privacy-safe live activity console.
 - Save and revoke a contact's explicit opt-in in MongoDB.
@@ -20,7 +25,8 @@ MongoDB contact and consent records.
 
 Only add contacts after they have clearly agreed to receive messages. Revoke
 consent promptly when a person opts out. This application does not implement
-automatic replies, group messaging, or bulk sending. Neonize connects through
+automatic replies, group messaging, or recipient broadcasts. A saved queue sends
+sequentially only to its selected, explicitly opted-in contact. Neonize uses
 WhatsApp's linked-device protocol; it is not Meta's official Cloud API.
 
 ## Run locally
@@ -52,6 +58,9 @@ Use **New > Blueprint** and select this repository. `render.yaml` configures an
 always-on Starter Web Service, a persistent disk for Neonize's session, and a
 generated dashboard token. Add `MONGO_URI` in the Render service environment.
 The MongoDB database must be reachable from Render.
+Queue settings and progress are persisted in MongoDB, so keep that database
+available across service restarts. The dashboard queue runner is intended for
+the single Render web-service instance configured by this Blueprint.
 
 For manual setup, use:
 
