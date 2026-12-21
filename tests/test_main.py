@@ -1,6 +1,7 @@
 import asyncio
 import time
 import unittest
+from types import SimpleNamespace
 
 from fastapi.testclient import TestClient
 
@@ -78,6 +79,7 @@ class FakeWhatsAppClient:
         self.paircode_handler = None
         self.paired_phone = None
         self.call_sequence = []
+        self.joined_groups = []
 
     @property
     def is_connected(self):
@@ -103,6 +105,9 @@ class FakeWhatsAppClient:
     async def send_message(self, recipient, message):
         self.sent_messages.append((recipient, message))
         return FakeMessageResult()
+
+    async def get_joined_groups(self):
+        return self.joined_groups
 
     async def PairPhone(self, phone, show_push_notification):
         self.call_sequence.append("pair_phone")
@@ -191,6 +196,7 @@ class DashboardTests(unittest.TestCase):
             headers=self.headers,
             json={
                 "to": "+15551234567",
+                "name": "Aarav",
                 "consent_note": "User opted in through signup form",
                 "confirmed": True,
             },
@@ -210,7 +216,7 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual(sent.json()["message_id"], "neonize-message-id")
         self.assertEqual(
             self.whatsapp_client.sent_messages,
-            [("15551234567", "Your order is ready.")],
+            [("15551234567", "Aarav,\n\nYour order is ready.")],
         )
         status = self.client.get("/ui/status").json()
         self.assertEqual(status["messages_sent"], 1)
@@ -274,6 +280,7 @@ class DashboardTests(unittest.TestCase):
             headers=self.headers,
             json={
                 "to": "+15551234567",
+                "name": "Maya",
                 "consent_note": "User opted in through signup form",
                 "confirmed": True,
             },
@@ -301,7 +308,7 @@ class DashboardTests(unittest.TestCase):
             time.sleep(0.05)
         self.assertEqual(
             self.whatsapp_client.sent_messages,
-            [("15551234567", "First shayari")],
+            [("15551234567", "Maya,\n\nFirst shayari")],
         )
         progress = self.database["message_configurations"].find_one(
             {"_id": "active"}
@@ -331,8 +338,8 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual(
             self.whatsapp_client.sent_messages,
             [
-                ("15551234567", "First shayari"),
-                ("15551234567", "Second shayari"),
+                ("15551234567", "Maya,\n\nFirst shayari"),
+                ("15551234567", "Maya,\n\nSecond shayari"),
             ],
         )
         progress = self.database["message_configurations"].find_one(
@@ -426,6 +433,26 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual(status.status_code, 200)
         self.assertFalse(status.json()["connected"])
         self.assertTrue(status.json()["qr_code"].startswith("data:image/png;base64,"))
+
+    def test_joined_group_names_and_ids_are_visible_but_not_sendable(self):
+        self.whatsapp_client.joined_groups = [
+            SimpleNamespace(
+                GroupName="Family",
+                JID=SimpleNamespace(User="120363012345678901", Server="g.us"),
+            ),
+            SimpleNamespace(
+                GroupName="Not a group",
+                JID=SimpleNamespace(User="15551234567", Server="s.whatsapp.net"),
+            ),
+        ]
+        response = self.client.get("/ui/groups")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            response.json(),
+            {"groups": [{"name": "Family", "jid": "120363012345678901@g.us"}]},
+        )
+        self.whatsapp_client.connected = False
+        self.assertEqual(self.client.get("/ui/groups").status_code, 503)
 
     def test_phone_pairing_code_requires_authenticated_csrf_and_normalizes_phone(self):
         self.whatsapp_client.connected = False

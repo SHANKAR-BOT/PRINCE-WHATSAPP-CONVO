@@ -22,13 +22,16 @@ MongoDB contact and consent records.
 - Monitor service uptime, successful sends this run, connection state, and a
   privacy-safe live activity console.
 - Save and revoke a contact's explicit opt-in in MongoDB.
-- Send a single text message to a contact who has opted in.
+- Save a recipient name with the contact; the name is prefixed to each direct
+  or scheduled message.
+- View joined WhatsApp group names and JIDs from the connected account.
 
 Only add contacts after they have clearly agreed to receive messages. Revoke
 consent promptly when a person opts out. This application does not implement
-automatic replies, group messaging, or recipient broadcasts. A saved queue sends
-sequentially only to its selected, explicitly opted-in contact. Neonize uses
-WhatsApp's linked-device protocol; it is not Meta's official Cloud API.
+automatic replies, group messaging, or recipient broadcasts. Group JIDs are
+displayed for reference only. A saved queue sends sequentially only to its
+selected, explicitly opted-in contact. Neonize uses WhatsApp's linked-device
+protocol; it is not Meta's official Cloud API.
 
 ## Run locally
 
