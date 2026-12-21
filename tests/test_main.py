@@ -1,14 +1,18 @@
+import asyncio
 import unittest
 
-import httpx
 from fastapi.testclient import TestClient
 
 from app.main import Settings, create_app, normalize_phone
 
 
 class FakeResult:
-    def __init__(self, matched_count):
+    def __init__(self, matched_count=0):
         self.matched_count = matched_count
+
+
+class FakeMessageResult:
+    ID = "neonize-message-id"
 
 
 class FakeCursor:
@@ -65,29 +69,72 @@ class FakeDatabase:
         return self.collections.setdefault(name, FakeCollection())
 
 
+class FakeWhatsAppClient:
+    def __init__(self):
+        self.connected = True
+        self.sent_messages = []
+        self.qr_handler = None
+        self.paircode_handler = None
+        self.paired_phone = None
+        self.call_sequence = []
+
+    @property
+    def is_connected(self):
+        return self.connected
+
+    @property
+    def is_logged_in(self):
+        return False
+
+    def qr(self, handler):
+        self.qr_handler = handler
+
+    def paircode(self, handler):
+        self.paircode_handler = handler
+
+    async def connect(self):
+        self.call_sequence.append("connect")
+        return None
+
+    async def disconnect(self):
+        self.connected = False
+
+    async def send_message(self, recipient, message):
+        self.sent_messages.append((recipient, message))
+        return FakeMessageResult()
+
+    async def PairPhone(self, phone, show_push_notification):
+        self.call_sequence.append("pair_phone")
+        self.paired_phone = (phone, show_push_notification)
+        return "1234-5678"
+
+
 class DashboardTests(unittest.TestCase):
     def setUp(self):
         self.database = FakeDatabase()
-        self.sent_requests = []
+        self.whatsapp_client = FakeWhatsAppClient()
+        self.loaded_banks = []
 
-        def send_handler(request):
-            self.sent_requests.append(request)
-            return httpx.Response(200, json={"messages": [{"id": "wamid.sent"}]})
+        async def message_bank_loader(bank_name):
+            self.loaded_banks.append(bank_name)
+            return {
+                "capital": "A safe birthday wish.",
+                "math": "A second safe greeting.",
+                "small": "A third safe greeting.",
+            }[bank_name]
 
-        self.http_client = httpx.Client(transport=httpx.MockTransport(send_handler))
         self.settings = Settings(
             mongo_uri="mongodb://localhost",
             mongo_db_name="test",
-            access_token="cloud-token",
-            phone_number_id="phone-id",
-            graph_api_version="vXX.X",
+            neonize_db_path="test-neonize.db",
             api_token="a-strong-test-dashboard-token-0123456789",
         )
         self.client_context = TestClient(
             create_app(
                 settings=self.settings,
                 database=self.database,
-                http_client=self.http_client,
+                neonize_client=self.whatsapp_client,
+                message_bank_loader=message_bank_loader,
             ),
             base_url="https://testserver",
         )
@@ -99,11 +146,15 @@ class DashboardTests(unittest.TestCase):
 
     def tearDown(self):
         self.client_context.__exit__(None, None, None)
-        self.http_client.close()
 
     def test_dashboard_login_uses_secure_session_and_csrf(self):
         self.assertEqual(self.client.get("/").status_code, 200)
-        self.assertIn("Official API", self.client.get("/").text)
+        self.assertIn("Neonize", self.client.get("/").text)
+        self.assertIn("PRINCE MALHOTRA", self.client.get("/").text)
+        self.assertIn("['91','India']", self.client.get("/").text)
+        self.assertIn("Service uptime", self.client.get("/").text)
+        self.assertIn("Live console", self.client.get("/").text)
+        self.assertIn("CAPITAL.txt", self.client.get("/").text)
         self.assertTrue(
             any(
                 cookie.name == "prince_convo_session" and cookie.secure
@@ -114,7 +165,7 @@ class DashboardTests(unittest.TestCase):
             create_app(
                 settings=self.settings,
                 database=FakeDatabase(),
-                http_client=self.http_client,
+                neonize_client=FakeWhatsAppClient(),
             ),
             base_url="https://testserver",
         )
@@ -133,7 +184,7 @@ class DashboardTests(unittest.TestCase):
         )
         self.assertEqual(rejected.status_code, 403)
 
-    def test_contact_consent_template_send_and_opt_out(self):
+    def test_contact_consent_message_send_and_opt_out(self):
         created = self.client.post(
             "/ui/contacts",
             headers=self.headers,
@@ -147,22 +198,28 @@ class DashboardTests(unittest.TestCase):
         self.assertTrue(self.database["contacts"].documents["15551234567"]["opted_in"])
 
         sent = self.client.post(
-            "/ui/messages/template",
+            "/ui/messages/send",
             headers=self.headers,
             json={
                 "to": "+15551234567",
-                "template_name": "order_update",
-                "language": "en_US",
-                "parameters": ["1042", "Ready"],
+                "message": "Your order is ready.",
             },
         )
         self.assertEqual(sent.status_code, 200)
-        self.assertEqual(sent.json()["message_id"], "wamid.sent")
-        self.assertEqual(len(self.sent_requests), 1)
+        self.assertEqual(sent.json()["message_id"], "neonize-message-id")
         self.assertEqual(
-            self.sent_requests[0].read(),
-            b'{"messaging_product":"whatsapp","recipient_type":"individual","to":"15551234567","type":"template","template":{"name":"order_update","language":{"code":"en_US"},"components":[{"type":"body","parameters":[{"type":"text","text":"1042"},{"type":"text","text":"Ready"}]}]}}',
+            self.whatsapp_client.sent_messages,
+            [("15551234567", "Your order is ready.")],
         )
+        status = self.client.get("/ui/status").json()
+        self.assertEqual(status["messages_sent"], 1)
+        self.assertGreaterEqual(status["uptime_seconds"], 0)
+        self.assertIn(
+            "Message sent successfully",
+            [event["message"] for event in status["console_events"]],
+        )
+        self.assertNotIn("+15551234567", str(status["console_events"]))
+        self.assertNotIn("Your order is ready", str(status["console_events"]))
 
         revoked = self.client.post(
             "/ui/contacts/opt-out",
@@ -171,39 +228,90 @@ class DashboardTests(unittest.TestCase):
         )
         self.assertEqual(revoked.status_code, 200)
         blocked = self.client.post(
-            "/ui/messages/template",
+            "/ui/messages/send",
             headers=self.headers,
-            json={
-                "to": "+15551234567",
-                "template_name": "order_update",
-                "language": "en_US",
-            },
+            json={"to": "+15551234567", "message": "This should not send."},
         )
         self.assertEqual(blocked.status_code, 403)
-        self.assertEqual(len(self.sent_requests), 1)
+        self.assertEqual(len(self.whatsapp_client.sent_messages), 1)
 
-    def test_template_requires_valid_input_and_contact_consent(self):
+    def test_message_requires_valid_input_and_contact_consent(self):
         no_contact = self.client.post(
-            "/ui/messages/template",
+            "/ui/messages/send",
             headers=self.headers,
-            json={
-                "to": "+15551234567",
-                "template_name": "order_update",
-                "language": "en_US",
-            },
+            json={"to": "+15551234567", "message": "Hello"},
         )
         self.assertEqual(no_contact.status_code, 403)
-        invalid_template = self.client.post(
-            "/ui/messages/template",
+        invalid_message = self.client.post(
+            "/ui/messages/send",
+            headers=self.headers,
+            json={"to": "+15551234567", "message": " "},
+        )
+        self.assertEqual(invalid_message.status_code, 422)
+        self.assertEqual(self.whatsapp_client.sent_messages, [])
+
+    def test_only_allowlisted_message_banks_load_for_authenticated_dashboard(self):
+        response = self.client.get("/ui/message-bank/capital")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["message"], "A safe birthday wish.")
+        self.assertEqual(self.loaded_banks, ["capital"])
+        missing = self.client.get("/ui/message-bank/unknown")
+        self.assertEqual(missing.status_code, 404)
+        self.assertEqual(self.loaded_banks, ["capital"])
+
+    def test_send_requires_active_neonize_connection(self):
+        self.whatsapp_client.connected = False
+        self.client.post(
+            "/ui/contacts",
             headers=self.headers,
             json={
                 "to": "+15551234567",
-                "template_name": "not approved!",
-                "language": "en_US",
+                "consent_note": "User opted in through signup form",
+                "confirmed": True,
             },
         )
-        self.assertEqual(invalid_template.status_code, 422)
-        self.assertEqual(self.sent_requests, [])
+        response = self.client.post(
+            "/ui/messages/send",
+            headers=self.headers,
+            json={"to": "+15551234567", "message": "Hello"},
+        )
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(self.whatsapp_client.sent_messages, [])
+
+    def test_neonize_pairing_qr_is_exposed_to_authenticated_dashboard(self):
+        self.whatsapp_client.connected = False
+        asyncio.run(self.whatsapp_client.qr_handler(self.whatsapp_client, b"pairing-data"))
+        status = self.client.get("/ui/status")
+        self.assertEqual(status.status_code, 200)
+        self.assertFalse(status.json()["connected"])
+        self.assertTrue(status.json()["qr_code"].startswith("data:image/png;base64,"))
+
+    def test_phone_pairing_code_requires_authenticated_csrf_and_normalizes_phone(self):
+        self.whatsapp_client.connected = False
+        unauthorized = self.client.post(
+            "/ui/pair-code", json={"phone": "+15551234567"}
+        )
+        self.assertEqual(unauthorized.status_code, 403)
+        response = self.client.post(
+            "/ui/pair-code",
+            headers=self.headers,
+            json={"phone": "+15551234567"},
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["pairing_code"], "1234-5678")
+        self.assertEqual(self.whatsapp_client.paired_phone, ("15551234567", True))
+        self.assertEqual(self.whatsapp_client.call_sequence, ["pair_phone", "connect"])
+        self.assertEqual(
+            self.client.get("/ui/status").json()["pairing_code"], "1234-5678"
+        )
+
+    def test_qr_pairing_starts_only_after_dashboard_request(self):
+        self.whatsapp_client.connected = False
+        response = self.client.post(
+            "/ui/pair-qr", headers=self.headers, json={}
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(self.whatsapp_client.call_sequence, ["connect"])
 
     def test_no_webhook_endpoint_and_phone_validation(self):
         self.assertEqual(self.client.post("/webhook").status_code, 404)
