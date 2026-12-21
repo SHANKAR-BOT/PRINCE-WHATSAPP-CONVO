@@ -1,9 +1,10 @@
 import asyncio
+import time
 import unittest
 
 from fastapi.testclient import TestClient
 
-from app.main import Settings, create_app, normalize_phone
+from app.main import Settings, create_app, normalize_phone, parse_message_bank
 
 
 class FakeResult:
@@ -258,6 +259,87 @@ class DashboardTests(unittest.TestCase):
         missing = self.client.get("/ui/message-bank/unknown")
         self.assertEqual(missing.status_code, 404)
         self.assertEqual(self.loaded_banks, ["capital"])
+
+    def test_raw_message_bank_is_split_into_numbered_lines(self):
+        self.assertEqual(
+            parse_message_bank(
+                "1. First shayari\r\n2) Second shayari\r\n\r\n3 - Third shayari\n"
+            ),
+            ["First shayari", "Second shayari", "Third shayari"],
+        )
+
+    def test_scheduled_queue_persists_and_resumes_after_restart(self):
+        self.client.post(
+            "/ui/contacts",
+            headers=self.headers,
+            json={
+                "to": "+15551234567",
+                "consent_note": "User opted in through signup form",
+                "confirmed": True,
+            },
+        )
+        saved = self.client.post(
+            "/ui/message-configuration",
+            headers=self.headers,
+            json={
+                "bank": "capital",
+                "to": "+15551234567",
+                "interval_seconds": 1,
+                "messages": ["First shayari", "Second shayari"],
+            },
+        )
+        self.assertEqual(saved.status_code, 200)
+        self.assertEqual(saved.json()["total"], 2)
+        self.assertEqual(
+            self.client.post(
+                "/ui/message-configuration/start", headers=self.headers, json={}
+            ).status_code,
+            200,
+        )
+        deadline = time.monotonic() + 3
+        while len(self.whatsapp_client.sent_messages) < 1 and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertEqual(
+            self.whatsapp_client.sent_messages,
+            [("15551234567", "First shayari")],
+        )
+        progress = self.database["message_configurations"].find_one(
+            {"_id": "active"}
+        )
+        self.assertEqual(progress["next_index"], 1)
+        self.assertTrue(progress["enabled"])
+
+        self.client_context.__exit__(None, None, None)
+        self.whatsapp_client.connected = True
+        self.client_context = TestClient(
+            create_app(
+                settings=self.settings,
+                database=self.database,
+                neonize_client=self.whatsapp_client,
+            ),
+            base_url="https://testserver",
+        )
+        self.client = self.client_context.__enter__()
+        self.csrf = self.client.post(
+            "/ui/login", json={"token": self.settings.api_token}
+        ).json()["csrf"]
+        self.headers = {"X-CSRF-Token": self.csrf}
+
+        deadline = time.monotonic() + 4
+        while len(self.whatsapp_client.sent_messages) < 2 and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertEqual(
+            self.whatsapp_client.sent_messages,
+            [
+                ("15551234567", "First shayari"),
+                ("15551234567", "Second shayari"),
+            ],
+        )
+        progress = self.database["message_configurations"].find_one(
+            {"_id": "active"}
+        )
+        self.assertEqual(progress["next_index"], 2)
+        self.assertFalse(progress["enabled"])
 
     def test_send_requires_active_neonize_connection(self):
         self.whatsapp_client.connected = False

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import base64
 import hmac
 import httpx
@@ -11,7 +12,7 @@ import secrets
 import time
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Awaitable, Callable
 
 from fastapi import FastAPI, HTTPException, Request
@@ -23,6 +24,8 @@ from starlette.middleware.sessions import SessionMiddleware
 PHONE_PATTERN = re.compile(r"^\+?[1-9]\d{7,14}$")
 MAX_MESSAGE_LENGTH = 4096
 MAX_MESSAGE_BANK_BYTES = 16 * 1024
+MAX_SCHEDULED_MESSAGES = 100
+MAX_SCHEDULE_INTERVAL_SECONDS = 24 * 60 * 60
 LOGGER = logging.getLogger(__name__)
 MESSAGE_BANK_URLS = {
     "capital": "https://raw.githubusercontent.com/SHANKAR-BOT/WHATSAPP-TXT-FILE/refs/heads/main/CAPITAL.txt",
@@ -43,7 +46,7 @@ button,input,textarea{font:inherit}button{border:0;border-radius:11px;padding:11
 .grid{display:grid;grid-template-columns:1fr 1fr;gap:18px}.card{background:linear-gradient(150deg,#12211a,#0d1813);border:1px solid var(--line);border-radius:20px;padding:22px;box-shadow:0 12px 40px #0002}.card.wide{grid-column:1/-1}.card h2{font-size:18px;margin-bottom:4px}.card>p{color:var(--muted);font-size:13px;margin-bottom:18px}
 .stats{display:grid;grid-template-columns:repeat(3,1fr);gap:14px;margin-bottom:18px}.stat{padding:18px 20px;background:linear-gradient(145deg,#14251d,#0c1712);border:1px solid var(--line);border-radius:18px;box-shadow:0 12px 35px #0002}.stat-label{color:var(--muted);font-size:12px;text-transform:uppercase;letter-spacing:.08em}.stat-value{display:block;margin-top:7px;font-size:clamp(20px,3vw,28px);font-weight:800;letter-spacing:-.04em}.stat-sub{font-size:12px;color:var(--muted)}.live-dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--red);margin-right:8px}.live-dot.on{background:var(--green);box-shadow:0 0 12px var(--green)}
 label{display:block;color:#b9cbbf;font-size:12px;font-weight:650;margin:12px 0 6px}input,textarea,select{width:100%;background:#08120e;border:1px solid #2a3c33;color:var(--text);border-radius:11px;padding:12px;outline:none}input:focus,textarea:focus,select:focus{border-color:var(--green);box-shadow:0 0 0 3px #42df9120}.row{display:grid;grid-template-columns:1fr 1fr;gap:12px}.phone-row{display:grid;grid-template-columns:minmax(145px,.45fr) 1fr;gap:10px}.phone-action{display:grid;grid-template-columns:minmax(145px,.45fr) 1fr auto;gap:10px}.check{display:flex;gap:10px;align-items:flex-start;color:var(--muted);font-size:12px;margin:14px 0}.check input{width:auto;margin-top:3px;accent-color:var(--green)}.full{width:100%;margin-top:14px}.notice{min-height:22px;margin-top:10px;font-size:13px;color:var(--muted)}.notice.error{color:var(--red)}.notice.good{color:var(--green)}
-.console{height:250px;overflow:auto;background:#050b08;border:1px solid #20352a;border-radius:13px;padding:14px;font:12px/1.7 ui-monospace,SFMono-Regular,Consolas,monospace}.console-line{display:grid;grid-template-columns:90px 1fr;gap:10px;color:#b5c8bb}.console-time{color:#648b73}.console-empty{color:var(--muted)}
+.console{height:250px;overflow:auto;background:#050b08;border:1px solid #20352a;border-radius:13px;padding:14px;font:12px/1.7 ui-monospace,SFMono-Regular,Consolas,monospace}.console-line{display:grid;grid-template-columns:90px 1fr;gap:10px;color:#b5c8bb}.console-time{color:#648b73}.console-empty{color:var(--muted)}.queue-preview{max-height:180px;overflow:auto;padding-left:28px;white-space:pre-wrap;color:var(--muted);font-size:12px}.queue-preview li{padding:5px 0}
 .contact{display:flex;justify-content:space-between;align-items:center;gap:18px;border-top:1px solid var(--line);padding:16px 0}.contact:first-of-type{margin-top:14px}.contact strong{display:block}.contact small{color:var(--muted)}.contact-actions{display:flex;gap:8px;align-items:center}.empty{padding:25px 0;color:var(--muted);text-align:center}.hidden{display:none!important}.login{max-width:430px;margin:10vh auto}.login .card{padding:30px}
 @media(max-width:720px){.grid{grid-template-columns:1fr}.card.wide{grid-column:auto}.shell{padding-top:22px}.contact{align-items:flex-start;flex-direction:column}.contact-actions{width:100%}.contact-actions button{flex:1}.row,.stats{grid-template-columns:1fr}.phone-action{grid-template-columns:1fr}.phone-row{grid-template-columns:135px 1fr}.console-line{grid-template-columns:72px 1fr}}
 </style></head>
@@ -56,6 +59,7 @@ label{display:block;color:#b9cbbf;font-size:12px;font-weight:650;margin:12px 0 6
 <article class="card wide"><h2>WhatsApp connection</h2><p id="connection-help">Choose QR pairing or request a code using your WhatsApp phone number.</p><div id="connection-status" class="notice">Checking connection…</div><button id="start-qr" class="secondary">Start QR pairing</button><img id="pairing-qr" class="hidden" alt="WhatsApp device pairing QR code" width="220" height="220"><div id="pairing-code" class="tag hidden"></div><form id="pair-code-form"><label for="pair-phone">Phone number</label><div class="phone-action"><select name="country_code" data-country-code aria-label="Country calling code" required></select><input id="pair-phone" name="phone" type="tel" inputmode="numeric" placeholder="9876543210" required><button>Generate pairing code</button></div><p class="muted">In WhatsApp, open Linked devices → Link a device → Link with phone number instead, then enter the code.</p></form><div class="notice" id="pair-code-notice"></div></article>
 <article class="card"><h2>Add opted-in contact</h2><p>Only add someone after they have clearly agreed to receive your WhatsApp messages.</p><form id="contact-form"><label>Phone number</label><div class="phone-row"><select name="country_code" data-country-code aria-label="Country calling code" required></select><input name="to" type="tel" inputmode="numeric" placeholder="9876543210" required></div><label>Consent record / source</label><input name="consent_note" placeholder="How and when they opted in" maxlength="300" required><label class="check"><input name="confirmed" type="checkbox" required><span>I confirm this person explicitly opted in to WhatsApp messages.</span></label><button class="full">Save consent</button></form><div class="notice" id="contact-notice"></div></article>
 <article class="card"><h2>Send a message</h2><p>Messages go only to a saved contact with recorded opt-in.</p><form id="send-form"><label>Opted-in recipient</label><div class="phone-row"><select name="country_code" data-country-code aria-label="Country calling code" required></select><input name="to" type="tel" inputmode="numeric" placeholder="9876543210" required></div><label for="message-bank">Message bank</label><select id="message-bank"><option value="custom">Custom text</option><option value="capital">CAPITAL.txt</option><option value="math">MATH.txt</option><option value="small">SMALL.txt</option></select><div id="bank-notice" class="notice"></div><label for="message-text">Message text</label><textarea id="message-text" name="message" maxlength="4096" rows="5" required></textarea><button class="full">Send one message</button></form><div class="notice" id="send-notice"></div></article>
+<article class="card"><h2>Shayari queue</h2><p>Send each non-empty line from a GitHub raw file, in order, to one opted-in contact with your chosen gap.</p><form id="schedule-form"><label for="schedule-bank">GitHub raw message bank</label><select id="schedule-bank"><option value="capital">CAPITAL.txt</option><option value="math">MATH.txt</option><option value="small">SMALL.txt</option></select><div class="phone-row"><div><label for="schedule-phone">Opted-in recipient</label><select name="country_code" data-country-code aria-label="Country calling code" required></select></div><input id="schedule-phone" name="to" type="tel" inputmode="numeric" placeholder="9876543210" required></div><label for="schedule-interval">Gap between messages (seconds)</label><input id="schedule-interval" type="number" min="1" max="86400" value="60" required><label>Messages to send (<span id="schedule-count">0</span>)</label><ol id="schedule-preview" class="queue-preview"></ol><button class="full">Save configuration</button></form><div class="notice" id="schedule-notice"></div><div class="notice" id="schedule-progress"></div><button id="schedule-start" class="secondary" type="button" disabled>Start</button> <button id="schedule-stop" class="danger" type="button" disabled>Stop</button></article>
 <article class="card wide"><h2>Live console</h2><p>Connection activity and successful sends. Recipient numbers and message contents are never logged here.</p><div id="console-lines" class="console" role="log" aria-live="polite"><div class="console-empty">Waiting for activity…</div></div></article>
 <article class="card wide"><h2>Consent list</h2><p>Stored in MongoDB. Revoking consent immediately blocks further sends from this dashboard.</p><div id="contacts"><div class="empty">Loading contacts…</div></div><div class="notice" id="list-notice"></div></article>
 </div></section>
@@ -67,15 +71,24 @@ const callingCodes=[['91','India'],['1','United States / Canada'],['44','United 
 document.querySelectorAll('[data-country-code]').forEach(select=>{for(const [code,country] of callingCodes){const option=document.createElement('option');option.value=code;option.textContent=`${country} (+${code})`;option.selected=code==='91';select.append(option)}});
 function internationalNumber(number,countryCode){const value=String(number||'').trim(),digits=value.replace(/\D/g,'');if(!digits)throw Error('Enter a phone number');return value.startsWith('+')?`+${digits}`:`+${countryCode}${digits}`}
 function formatUptime(seconds){const total=Math.floor(seconds||0),days=Math.floor(total/86400),hours=Math.floor(total%86400/3600),minutes=Math.floor(total%3600/60),secs=total%60;return{main:days?`${days}d ${hours}h`:`${hours}h ${minutes}m`,detail:`${minutes}m ${secs}s · since latest restart`}}
-function show(logged,csrf){document.body.dataset.csrf=csrf||'';$('#login-view').classList.toggle('hidden',logged);$('#app-view').classList.toggle('hidden',!logged);$('#logout').classList.toggle('hidden',!logged);if(logged){loadContacts();loadStatus()}}
+let scheduledMessages=[];
+function renderScheduledMessages(messages){scheduledMessages=messages;const list=$('#schedule-preview');list.replaceChildren();for(const message of messages){const item=document.createElement('li');item.textContent=message;list.append(item)}$('#schedule-count').textContent=String(messages.length)}
+async function loadScheduledBank(bank){notice($('#schedule-notice'),'Loading selected shayari…');try{const d=await api('/ui/message-bank/'+encodeURIComponent(bank)+'/messages');renderScheduledMessages(d.messages);notice($('#schedule-notice'),d.messages.length+' message(s) loaded.')}catch(e){renderScheduledMessages([]);notice($('#schedule-notice'),e.message,true)}}
+async function loadScheduleConfiguration(){try{const d=await api('/ui/message-configuration');if(d.configured){$('#schedule-bank').value=d.bank;$('#schedule-phone').value='+'+d.recipient;$('#schedule-interval').value=d.interval_seconds;renderScheduledMessages(d.messages);notice($('#schedule-notice'),'Saved configuration restored.')}else{await loadScheduledBank($('#schedule-bank').value)}}catch(e){notice($('#schedule-notice'),e.message,true)}}
+function updateScheduleStatus(schedule){const configured=schedule.configured,total=schedule.total||0,position=schedule.position||0;$('#schedule-progress').textContent=configured?`${schedule.enabled?'Running':'Stopped'} · ${position} of ${total} messages sent${schedule.last_error?' · '+schedule.last_error:''}`:'No saved configuration';$('#schedule-progress').className='notice'+(schedule.last_error?' error':'');$('#schedule-start').disabled=!configured||schedule.enabled||position>=total;$('#schedule-start').textContent=position?'Resume':'Start';$('#schedule-stop').disabled=!configured||!schedule.enabled}
+function show(logged,csrf){document.body.dataset.csrf=csrf||'';$('#login-view').classList.toggle('hidden',logged);$('#app-view').classList.toggle('hidden',!logged);$('#logout').classList.toggle('hidden',!logged);if(logged){loadContacts();loadStatus();loadScheduleConfiguration()}}
 function renderConsole(events){const box=$('#console-lines');box.replaceChildren();if(!events.length){const empty=document.createElement('div');empty.className='console-empty';empty.textContent='Waiting for activity…';box.append(empty);return}for(const event of events){const row=document.createElement('div'),stamp=document.createElement('span'),message=document.createElement('span');row.className='console-line';stamp.className='console-time';stamp.textContent=new Date(event.at).toLocaleTimeString();message.textContent=event.message;row.append(stamp,message);box.append(row)}box.scrollTop=box.scrollHeight}
-async function loadStatus(){try{const d=await api('/ui/status'),uptime=formatUptime(d.uptime_seconds);$('#connection-status').textContent=d.error||(d.connected?'WhatsApp connected':'Choose a pairing method');$('#connection-status').className='notice '+(d.connected?'good':d.error?'error':'');$('#connection-help').textContent=d.error?'Check the server logs and restart the service.':d.connected?'Your WhatsApp account is linked.':'Use QR with another phone, or generate a code to link this phone.';$('#pairing-qr').src=d.qr_code||'';$('#pairing-qr').classList.toggle('hidden',d.connected||!d.qr_code);$('#pairing-code').textContent=d.pairing_code||'';$('#pairing-code').classList.toggle('hidden',d.connected||!d.pairing_code);$('#pair-code-form').classList.toggle('hidden',d.connected);$('#start-qr').classList.toggle('hidden',d.connected);$('#uptime').textContent=uptime.main;$('#uptime-detail').textContent=uptime.detail;$('#sent-count').textContent=Number(d.messages_sent||0).toLocaleString();$('#connection-label').textContent=d.connected?'Connected':'Offline';$('#connection-dot').classList.toggle('on',d.connected);renderConsole(d.console_events||[])}catch(e){notice($('#connection-status'),e.message,true)}}
+async function loadStatus(){try{const d=await api('/ui/status'),uptime=formatUptime(d.uptime_seconds);$('#connection-status').textContent=d.error||(d.connected?'WhatsApp connected':'Choose a pairing method');$('#connection-status').className='notice '+(d.connected?'good':d.error?'error':'');$('#connection-help').textContent=d.error?'Check the server logs and restart the service.':d.connected?'Your WhatsApp account is linked.':'Use QR with another phone, or generate a code to link this phone.';$('#pairing-qr').src=d.qr_code||'';$('#pairing-qr').classList.toggle('hidden',d.connected||!d.qr_code);$('#pairing-code').textContent=d.pairing_code||'';$('#pairing-code').classList.toggle('hidden',d.connected||!d.pairing_code);$('#pair-code-form').classList.toggle('hidden',d.connected);$('#start-qr').classList.toggle('hidden',d.connected);$('#uptime').textContent=uptime.main;$('#uptime-detail').textContent=uptime.detail;$('#sent-count').textContent=Number(d.messages_sent||0).toLocaleString();$('#connection-label').textContent=d.connected?'Connected':'Offline';$('#connection-dot').classList.toggle('on',d.connected);updateScheduleStatus(d.schedule);renderConsole(d.console_events||[])}catch(e){notice($('#connection-status'),e.message,true)}}
 async function loadContacts(){const box=$('#contacts');try{const d=await api('/ui/state');box.replaceChildren();if(!d.contacts.length){box.innerHTML='<div class="empty">No contacts saved yet. Add an opted-in contact above.</div>';return}for(const c of d.contacts){const item=document.createElement('div');item.className='contact';const info=document.createElement('div'),name=document.createElement('strong'),meta=document.createElement('small');name.textContent='+'+c.phone;meta.textContent=(c.opted_in?'Opted in':'Opted out')+' · '+(c.consent_note||'No note');info.append(name,meta);item.append(info);if(c.opted_in){const b=document.createElement('button');b.className='danger';b.textContent='Revoke consent';b.onclick=async()=>{if(!confirm('Revoke consent for this number?'))return;try{await api('/ui/contacts/opt-out',{to:'+'+c.phone});await loadContacts()}catch(e){notice($('#list-notice'),e.message,true)}};item.append(b)}box.append(item)}}catch(e){notice($('#list-notice'),e.message,true)}}
 $('#login-form').onsubmit=async e=>{e.preventDefault();try{const d=await api('/ui/login',{token:$('#token').value});$('#token').value='';show(true,d.csrf)}catch(x){notice($('#login-notice'),x.message,true)}};
 $('#logout').onclick=async()=>{try{const d=await api('/ui/logout',{});show(false,d.csrf)}catch(e){notice($('#login-notice'),e.message,true)}};
 $('#contact-form').onsubmit=async e=>{e.preventDefault();const f=new FormData(e.target);try{await api('/ui/contacts',{to:internationalNumber(f.get('to'),f.get('country_code')),consent_note:f.get('consent_note'),confirmed:f.get('confirmed')==='on'});e.target.reset();notice($('#contact-notice'),'Consent record saved.');await loadContacts()}catch(x){notice($('#contact-notice'),x.message,true)}};
 $('#send-form').onsubmit=async e=>{e.preventDefault();const f=new FormData(e.target);try{const d=await api('/ui/messages/send',{to:internationalNumber(f.get('to'),f.get('country_code')),message:f.get('message')});notice($('#send-notice'),'Sent successfully · '+(d.message_id||'accepted'));await loadStatus()}catch(x){notice($('#send-notice'),x.message,true)}};
 $('#message-bank').onchange=async e=>{const bank=e.target.value;if(bank==='custom'){notice($('#bank-notice'),'Paste your own single message below.');return}const field=$('#message-text');field.disabled=true;notice($('#bank-notice'),'Loading selected text…');try{const d=await api('/ui/message-bank/'+encodeURIComponent(bank));field.value=d.message;notice($('#bank-notice'),'Text loaded. Review or edit it before sending.')}catch(x){notice($('#bank-notice'),x.message,true)}finally{field.disabled=false}};
+$('#schedule-bank').onchange=e=>loadScheduledBank(e.target.value);
+$('#schedule-form').onsubmit=async e=>{e.preventDefault();const f=new FormData(e.target);try{const d=await api('/ui/message-configuration',{bank:$('#schedule-bank').value,to:internationalNumber(f.get('to'),f.get('country_code')),interval_seconds:Number($('#schedule-interval').value),messages:scheduledMessages});notice($('#schedule-notice'),'Configuration saved · '+d.total+' messages.');await loadStatus()}catch(x){notice($('#schedule-notice'),x.message,true)}};
+$('#schedule-start').onclick=async()=>{try{await api('/ui/message-configuration/start',{});await loadStatus()}catch(e){notice($('#schedule-notice'),e.message,true)}};
+$('#schedule-stop').onclick=async()=>{try{await api('/ui/message-configuration/stop',{});await loadStatus()}catch(e){notice($('#schedule-notice'),e.message,true)}};
 $('#pair-code-form').onsubmit=async e=>{e.preventDefault();const f=new FormData(e.target),button=e.submitter;button.disabled=true;try{const d=await api('/ui/pair-code',{phone:internationalNumber(f.get('phone'),f.get('country_code'))});$('#pairing-code').textContent=d.pairing_code;$('#pairing-code').classList.remove('hidden');notice($('#pair-code-notice'),'Enter this code in WhatsApp on the phone you are linking.');await loadStatus()}catch(x){notice($('#pair-code-notice'),x.message,true)}finally{button.disabled=false}};
 $('#start-qr').onclick=async()=>{const button=$('#start-qr');button.disabled=true;try{await api('/ui/pair-qr',{});await loadStatus()}catch(e){notice($('#connection-status'),e.message,true)}finally{button.disabled=false}};
 (async()=>{try{const d=await api('/ui/state');show(true,d.csrf)}catch{show(false,'')}})();
@@ -128,6 +141,24 @@ def record_console_event(application: FastAPI, message: str) -> None:
     del events[:-50]
 
 
+def parse_message_bank(message_bank: str) -> list[str]:
+    messages = [
+        re.sub(r"^\d{1,3}(?:\s*[.)\]:-]|\s+)\s*", "", line.strip()).strip()
+        for line in message_bank.replace("\r\n", "\n").splitlines()
+        if line.strip()
+    ]
+    messages = [message for message in messages if message]
+    if not messages:
+        raise ValueError("Selected message bank is empty")
+    if len(messages) > MAX_SCHEDULED_MESSAGES:
+        raise ValueError(
+            f"Message bank cannot contain more than {MAX_SCHEDULED_MESSAGES} messages"
+        )
+    if any(len(message) > MAX_MESSAGE_LENGTH for message in messages):
+        raise ValueError("Each message must be 4096 characters or fewer")
+    return messages
+
+
 def create_app(
     *,
     settings: Settings | None = None,
@@ -143,6 +174,102 @@ def create_app(
                 await application.state.neonize_client.connect()
             )
 
+    async def deliver_message(application: FastAPI, recipient: str, message: str) -> Any:
+        contact = application.state.database["contacts"].find_one(
+            {"_id": recipient, "opted_in": True}
+        )
+        if not contact:
+            raise HTTPException(status_code=403, detail="Recipient has not opted in")
+        client = application.state.neonize_client
+        if not client.is_connected:
+            raise HTTPException(status_code=503, detail="WhatsApp is not connected")
+        try:
+            result = await client.send_message(recipient, message.strip())
+        except NeonizeError:
+            raise HTTPException(
+                status_code=502, detail="Neonize could not send the message"
+            ) from None
+        application.state.messages_sent += 1
+        record_console_event(application, "Message sent successfully")
+        return result
+
+    async def scheduled_sender(application: FastAPI) -> None:
+        configurations = application.state.database["message_configurations"]
+        while True:
+            async with application.state.scheduler_lock:
+                config = configurations.find_one({"_id": "active"})
+                if (
+                    config
+                    and config.get("enabled")
+                    and config.get("next_index", 0) < len(config.get("messages", []))
+                    and application.state.neonize_client.is_connected
+                ):
+                    now = datetime.now(timezone.utc)
+                    next_send_at = config.get("next_send_at") or now
+                    if next_send_at.tzinfo is None:
+                        next_send_at = next_send_at.replace(tzinfo=timezone.utc)
+                    if next_send_at <= now:
+                        try:
+                            await deliver_message(
+                                application,
+                                config["recipient"],
+                                config["messages"][config["next_index"]],
+                            )
+                        except HTTPException as error:
+                            configurations.update_one(
+                                {"_id": "active"},
+                                {
+                                    "$set": {
+                                        "enabled": False,
+                                        "last_error": error.detail,
+                                    }
+                                },
+                            )
+                            record_console_event(
+                                application, "Scheduled sending paused after an error"
+                            )
+                        else:
+                            next_index = config["next_index"] + 1
+                            completed = next_index >= len(config["messages"])
+                            configurations.update_one(
+                                {"_id": "active"},
+                                {
+                                    "$set": {
+                                        "next_index": next_index,
+                                        "enabled": not completed,
+                                        "next_send_at": (
+                                            None
+                                            if completed
+                                            else now
+                                            + timedelta(
+                                                seconds=config["interval_seconds"]
+                                            )
+                                        ),
+                                    },
+                                    "$unset": {"last_error": ""},
+                                },
+                            )
+                            if completed:
+                                record_console_event(
+                                    application, "Scheduled message queue completed"
+                                )
+            await asyncio.sleep(1)
+
+    def schedule_status() -> dict[str, Any]:
+        config = application.state.database["message_configurations"].find_one(
+            {"_id": "active"}
+        )
+        if not config:
+            return {"configured": False, "enabled": False, "position": 0, "total": 0}
+        return {
+            "configured": True,
+            "enabled": bool(config.get("enabled")),
+            "position": min(config.get("next_index", 0), len(config.get("messages", []))),
+            "total": len(config.get("messages", [])),
+            "interval_seconds": config.get("interval_seconds"),
+            "last_error": config.get("last_error"),
+        }
+
     @asynccontextmanager
     async def lifespan(application: FastAPI):
         application.state.settings = settings or Settings.from_env()
@@ -154,6 +281,7 @@ def create_app(
             application.state.mongo_client = client
             application.state.database = client[application.state.settings.mongo_db_name]
         application.state.database["contacts"].create_index("opted_in")
+        application.state.database["message_configurations"].create_index("enabled")
         if neonize_client is None:
             from neonize.aioze.client import NewAClient
 
@@ -170,6 +298,8 @@ def create_app(
         application.state.console_events = []
         application.state.connection_error_logged = False
         application.state.last_connected = False
+        application.state.scheduler_lock = asyncio.Lock()
+        application.state.scheduler_task = None
         record_console_event(application, "Dashboard service started")
 
         async def save_qr(_client: Any, qr_data: bytes) -> None:
@@ -193,8 +323,18 @@ def create_app(
         try:
             if application.state.neonize_client.is_logged_in:
                 await connect_whatsapp(application)
+            application.state.scheduler_task = asyncio.create_task(
+                scheduled_sender(application)
+            )
             yield
         finally:
+            scheduler_task = application.state.scheduler_task
+            if scheduler_task is not None:
+                scheduler_task.cancel()
+                try:
+                    await scheduler_task
+                except asyncio.CancelledError:
+                    pass
             connect_task = application.state.neonize_connect_task
             if connect_task is not None:
                 await application.state.neonize_client.disconnect()
@@ -307,6 +447,175 @@ def create_app(
             raise HTTPException(status_code=502, detail="Selected message is too long")
         return {"bank": bank_name, "message": message.strip()}
 
+    @application.get("/ui/message-bank/{bank_name}/messages")
+    async def get_message_bank_messages(
+        bank_name: str, request: Request
+    ) -> dict[str, Any]:
+        require_dashboard_session(request)
+        url = MESSAGE_BANK_URLS.get(bank_name)
+        if url is None:
+            raise HTTPException(status_code=404, detail="Message bank not found")
+        try:
+            if message_bank_loader is not None:
+                message_bank = await message_bank_loader(bank_name)
+            else:
+                async with httpx.AsyncClient(
+                    timeout=8.0, follow_redirects=False
+                ) as client:
+                    response = await client.get(url)
+                response.raise_for_status()
+                if len(response.content) > MAX_MESSAGE_BANK_BYTES:
+                    raise HTTPException(
+                        status_code=502, detail="Message bank is too large"
+                    )
+                message_bank = response.text
+        except httpx.HTTPError:
+            LOGGER.exception("Could not fetch message bank %s", bank_name)
+            raise HTTPException(
+                status_code=502, detail="Could not load selected message bank"
+            ) from None
+        if not isinstance(message_bank, str):
+            raise HTTPException(status_code=502, detail="Invalid message bank")
+        if len(message_bank.encode("utf-8")) > MAX_MESSAGE_BANK_BYTES:
+            raise HTTPException(status_code=502, detail="Message bank is too large")
+        try:
+            messages = parse_message_bank(message_bank)
+        except ValueError as error:
+            raise HTTPException(status_code=502, detail=str(error)) from None
+        return {"bank": bank_name, "messages": messages}
+
+    @application.get("/ui/message-configuration")
+    def get_message_configuration(request: Request) -> dict[str, Any]:
+        require_dashboard_session(request)
+        config = application.state.database["message_configurations"].find_one(
+            {"_id": "active"}
+        )
+        if config is None:
+            return {"configured": False}
+        return {
+            "configured": True,
+            "bank": config["bank"],
+            "recipient": config["recipient"],
+            "interval_seconds": config["interval_seconds"],
+            "messages": config["messages"],
+            "next_index": config["next_index"],
+            "enabled": config["enabled"],
+            "last_error": config.get("last_error"),
+        }
+
+    @application.post("/ui/message-configuration")
+    async def save_message_configuration(request: Request) -> dict[str, Any]:
+        csrf = require_dashboard_session(request)
+        check_csrf(request, csrf)
+        try:
+            payload = await request.json()
+        except ValueError:
+            raise HTTPException(status_code=400, detail="Invalid JSON") from None
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=422, detail="Invalid configuration")
+        bank = payload.get("bank")
+        if not isinstance(bank, str) or bank not in MESSAGE_BANK_URLS:
+            raise HTTPException(status_code=422, detail="Select a valid message bank")
+        try:
+            recipient = normalize_phone(payload.get("to", ""))
+        except (ValueError, TypeError) as error:
+            raise HTTPException(status_code=422, detail=str(error)) from None
+        raw_messages = payload.get("messages")
+        if (
+            not isinstance(raw_messages, list)
+            or not raw_messages
+            or len(raw_messages) > MAX_SCHEDULED_MESSAGES
+            or any(
+                not isinstance(message, str)
+                or not message.strip()
+                or len(message.strip()) > MAX_MESSAGE_LENGTH
+                for message in raw_messages
+            )
+        ):
+            raise HTTPException(status_code=422, detail="Invalid scheduled messages")
+        interval = payload.get("interval_seconds")
+        if (
+            isinstance(interval, bool)
+            or not isinstance(interval, int)
+            or not 1 <= interval <= MAX_SCHEDULE_INTERVAL_SECONDS
+        ):
+            raise HTTPException(
+                status_code=422,
+                detail="Interval must be between 1 and 86400 seconds",
+            )
+        contact = application.state.database["contacts"].find_one(
+            {"_id": recipient, "opted_in": True}
+        )
+        if not contact:
+            raise HTTPException(status_code=403, detail="Recipient has not opted in")
+        async with application.state.scheduler_lock:
+            application.state.database["message_configurations"].update_one(
+                {"_id": "active"},
+                {
+                    "$set": {
+                        "bank": bank,
+                        "recipient": recipient,
+                        "messages": [message.strip() for message in raw_messages],
+                        "interval_seconds": interval,
+                        "next_index": 0,
+                        "enabled": False,
+                        "next_send_at": None,
+                    },
+                    "$unset": {"last_error": ""},
+                },
+                upsert=True,
+            )
+        return {"status": "saved", "total": len(raw_messages)}
+
+    @application.post("/ui/message-configuration/start")
+    async def start_scheduled_messages(request: Request) -> dict[str, Any]:
+        csrf = require_dashboard_session(request)
+        check_csrf(request, csrf)
+        async with application.state.scheduler_lock:
+            configurations = application.state.database["message_configurations"]
+            config = configurations.find_one({"_id": "active"})
+            if config is None:
+                raise HTTPException(
+                    status_code=409, detail="Save a message configuration first"
+                )
+            if config["next_index"] >= len(config["messages"]):
+                raise HTTPException(
+                    status_code=409,
+                    detail="Message queue is complete; save the configuration again",
+                )
+            if config.get("enabled"):
+                return {"status": "started"}
+            if not application.state.database["contacts"].find_one(
+                {"_id": config["recipient"], "opted_in": True}
+            ):
+                raise HTTPException(status_code=403, detail="Recipient has not opted in")
+            configurations.update_one(
+                {"_id": "active"},
+                {
+                    "$set": {
+                        "enabled": True,
+                        "next_send_at": datetime.now(timezone.utc),
+                    },
+                    "$unset": {"last_error": ""},
+                },
+            )
+        return {"status": "started"}
+
+    @application.post("/ui/message-configuration/stop")
+    async def stop_scheduled_messages(request: Request) -> dict[str, str]:
+        csrf = require_dashboard_session(request)
+        check_csrf(request, csrf)
+        async with application.state.scheduler_lock:
+            result = application.state.database["message_configurations"].update_one(
+                {"_id": "active"},
+                {"$set": {"enabled": False}},
+            )
+            if not result.matched_count:
+                raise HTTPException(
+                    status_code=404, detail="No message configuration is saved"
+                )
+        return {"status": "stopped"}
+
     @application.get("/ui/status")
     def whatsapp_status(request: Request) -> dict[str, Any]:
         require_dashboard_session(request)
@@ -337,6 +646,7 @@ def create_app(
                     ),
                     "messages_sent": application.state.messages_sent,
                     "console_events": application.state.console_events,
+                    "schedule": schedule_status(),
                 }
         return {
             "connected": connected,
@@ -348,6 +658,7 @@ def create_app(
             ),
             "messages_sent": application.state.messages_sent,
             "console_events": application.state.console_events,
+            "schedule": schedule_status(),
         }
 
     @application.post("/ui/pair-qr")
@@ -471,20 +782,7 @@ def create_app(
             raise HTTPException(status_code=422, detail="Message text is required")
         if len(message) > MAX_MESSAGE_LENGTH:
             raise HTTPException(status_code=422, detail="Message must be 4096 characters or fewer")
-        contact = application.state.database["contacts"].find_one(
-            {"_id": recipient, "opted_in": True}
-        )
-        if not contact:
-            raise HTTPException(status_code=403, detail="Recipient has not opted in")
-        client = application.state.neonize_client
-        if not client.is_connected:
-            raise HTTPException(status_code=503, detail="WhatsApp is not connected")
-        try:
-            result = await client.send_message(recipient, message.strip())
-        except NeonizeError:
-            raise HTTPException(status_code=502, detail="Neonize could not send the message") from None
-        application.state.messages_sent += 1
-        record_console_event(application, "Message sent successfully")
+        result = await deliver_message(application, recipient, message)
         message_id = getattr(result, "ID", None)
         return {"status": "sent", "message_id": message_id}
 
