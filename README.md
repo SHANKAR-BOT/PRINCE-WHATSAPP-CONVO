@@ -69,6 +69,9 @@ generated cookie-signing secret. Set these Render environment variables:
 For manual setup, create a persistent disk mounted at `/var/data` and set
 `NEONIZE_DB_PATH=/var/data/neonize.db`. Queue settings and progress are stored
 in MongoDB, so keep that database available across service restarts.
+Setting `NEONIZE_DB_PATH` alone does not mount a disk. If the dashboard reports
+that session storage is not writable, attach the disk to the Render service at
+the configured directory and redeploy.
 
 The persistent disk retains each user's linked WhatsApp session across
 deploys. A deploy by itself does not link an account. Keep one Render web

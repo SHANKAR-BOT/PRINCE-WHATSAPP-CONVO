@@ -208,8 +208,22 @@ def create_app(
                 session_directory = configured_path.parent / (
                     f"{configured_path.stem}-sessions"
                 )
-                session_directory.mkdir(parents=True, exist_ok=True)
-                session_directory.chmod(0o700)
+                try:
+                    session_directory.mkdir(parents=True, exist_ok=True)
+                    session_directory.chmod(0o700)
+                except OSError:
+                    LOGGER.exception(
+                        "Cannot prepare Neonize session storage at %s",
+                        session_directory,
+                    )
+                    raise HTTPException(
+                        status_code=503,
+                        detail=(
+                            "WhatsApp session storage is not writable under "
+                            f"{configured_path.parent}. Attach a writable Render "
+                            "persistent disk at that path, then redeploy."
+                        ),
+                    ) from None
                 session_path = str(session_directory / f"{user_id}.db")
                 if neonize_client_factory is not None:
                     client = neonize_client_factory(session_path)
@@ -310,7 +324,19 @@ def create_app(
                     user_id = config.get("user_id")
                     if not isinstance(user_id, str):
                         continue
-                    runtime = await runtime_for(user_id)
+                    try:
+                        runtime = await runtime_for(user_id)
+                    except HTTPException as error:
+                        configurations.update_one(
+                            {"_id": config["_id"], "user_id": user_id},
+                            {
+                                "$set": {
+                                    "enabled": False,
+                                    "last_error": error.detail,
+                                }
+                            },
+                        )
+                        continue
                     async with runtime.scheduler_lock:
                         if (
                             not runtime.connected
