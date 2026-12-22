@@ -14,8 +14,8 @@ GridFS so it can be restored after a restart.
   recipients, message queues, and WhatsApp sessions are isolated per account.
 - Connect using a QR code on another phone, or request a phone pairing code
   when linking from the same phone.
-- Configure one recipient, their saved name and opt-in record, message interval,
-  and send-once or repeat mode from one simple form.
+- Configure one recipient, their saved name and opt-in confirmation, message
+  interval, and send-once or repeat mode from one simple form.
 - Load messages from an allowlisted GitHub text file or enter custom messages,
   one per line. Save the configuration and queue progress in MongoDB.
   Each non-empty line is sent individually to the opted-in recipient.
@@ -23,6 +23,7 @@ GridFS so it can be restored after a restart.
   stopped until resumed from the dashboard. Choose **Repeat continuously**
   to loop through the selected lines until you stop the queue.
 - The saved recipient name is prefixed to each scheduled message.
+- The activity console uses color-coded events and 12-hour India Standard Time.
 
 Only send messages to people who have explicitly agreed to receive them. The
 queue sends sequentially only to the one saved recipient. Neonize uses
