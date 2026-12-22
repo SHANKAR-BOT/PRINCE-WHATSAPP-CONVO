@@ -5,6 +5,7 @@ import base64
 import hashlib
 import hmac
 import httpx
+import inspect
 import io
 import logging
 import os
@@ -186,6 +187,13 @@ def verify_password(password: str, salt_hex: str, expected_hex: str) -> bool:
     salt = bytes.fromhex(salt_hex)
     _, actual_hex = hash_password(password, salt)
     return hmac.compare_digest(actual_hex, expected_hex)
+
+
+async def is_whatsapp_logged_in(client: Any) -> bool:
+    result = client.is_logged_in
+    if inspect.isawaitable(result):
+        result = await result
+    return bool(result)
 
 
 def parse_message_bank(message_bank: str) -> list[str]:
@@ -393,8 +401,8 @@ def create_app(
             )
             if storage_warning and application.state.session_bucket is not None:
                 runtime.storage_warning = (
-                    "Render is using temporary local storage; your WhatsApp session "
-                    "is backed up in MongoDB."
+                    "Render is using temporary local storage; linked WhatsApp "
+                    "sessions are backed up in MongoDB."
                 )
             from neonize.aioze.events import (
                 ConnectedEv,
@@ -433,7 +441,7 @@ def create_app(
             client.event(StreamReplacedEv)(on_disconnected)
             client.event(LoggedOutEv)(on_disconnected)
             application.state.runtimes[user_id] = runtime
-            if client.is_logged_in:
+            if await is_whatsapp_logged_in(client):
                 await connect_whatsapp(runtime)
             return runtime
 
@@ -475,7 +483,7 @@ def create_app(
         client = runtime.client
         if (
             not runtime.connected
-            or not client.is_logged_in
+            or not await is_whatsapp_logged_in(client)
         ):
             raise HTTPException(status_code=503, detail="WhatsApp is not connected")
         try:
@@ -512,7 +520,7 @@ def create_app(
                     async with runtime.scheduler_lock:
                         if (
                             not runtime.connected
-                            or not runtime.client.is_logged_in
+                            or not await is_whatsapp_logged_in(runtime.client)
                             or config.get("next_index", 0)
                             >= len(config.get("messages", []))
                         ):
@@ -785,7 +793,7 @@ def create_app(
     async def joined_groups(request: Request) -> dict[str, Any]:
         runtime = await runtime_for(current_user_id(request))
         client = runtime.client
-        if not runtime.connected or not client.is_logged_in:
+        if not runtime.connected or not await is_whatsapp_logged_in(client):
             raise HTTPException(status_code=503, detail="WhatsApp is not connected")
         try:
             joined = await client.get_joined_groups()
@@ -983,7 +991,7 @@ def create_app(
         check_csrf(request, csrf)
         user_id = current_user_id(request)
         runtime = await runtime_for(user_id)
-        if not runtime.connected or not runtime.client.is_logged_in:
+        if not runtime.connected or not await is_whatsapp_logged_in(runtime.client):
             raise HTTPException(status_code=503, detail="Connect WhatsApp before starting")
         async with application.state.scheduler_lock:
             configurations = application.state.database["message_configurations"]
@@ -1044,7 +1052,7 @@ def create_app(
         user_id = current_user_id(request)
         runtime = await runtime_for(user_id)
         client = runtime.client
-        linked = bool(client.is_logged_in)
+        linked = await is_whatsapp_logged_in(client)
         connect_task = runtime.connect_task
         if connect_task is not None and connect_task.done():
             try:
@@ -1085,7 +1093,7 @@ def create_app(
         csrf = require_dashboard_session(request)
         check_csrf(request, csrf)
         runtime = await runtime_for(current_user_id(request))
-        if runtime.client.is_logged_in:
+        if await is_whatsapp_logged_in(runtime.client):
             raise HTTPException(status_code=409, detail="Your account already has a saved WhatsApp session")
         connect_task = runtime.connect_task
         if connect_task is not None and not connect_task.done():
@@ -1111,7 +1119,7 @@ def create_app(
         runtime = await runtime_for(current_user_id(request))
         client = runtime.client
         connect_task = runtime.connect_task
-        if client.is_logged_in:
+        if await is_whatsapp_logged_in(client):
             raise HTTPException(
                 status_code=409, detail="Your account already has a saved WhatsApp session"
             )
