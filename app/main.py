@@ -83,7 +83,7 @@ function show(logged,csrf){document.body.dataset.csrf=csrf||'';$('#login-view').
 async function loadStatus(){
 try{
 const d=await api('/ui/status'),connected=d.connected,linked=d.linked,pairing=d.pairing;
-$('#connection-status').textContent=d.error||(connected?'WhatsApp connected':linked?'Saved session found, but WhatsApp is not connected':d.qr_code?'Scan this QR code with WhatsApp':d.pairing_code?'Enter this pairing code in WhatsApp':pairing?'Starting pairing…':'Not connected yet. Generate a QR code or pairing code.');
+$('#connection-status').textContent=d.error||(connected?'WhatsApp connected':linked?'Saved WhatsApp session found · reconnecting automatically':d.qr_code?'Scan this QR code with WhatsApp':d.pairing_code?'Enter this pairing code in WhatsApp':pairing?'Starting pairing…':'Not connected yet. Generate a QR code or pairing code.');
 $('#connection-status').className='notice '+(connected?'good':d.error?'error':'');
 const help=d.error?'Check the Render logs for the connection error.':connected?'WhatsApp is ready. Configure and save your message queue below.':linked?'A saved WhatsApp session belongs to this account. Wait for it to reconnect; contact the administrator if it is not yours.':pairing?'Waiting for WhatsApp pairing details. The QR will appear here when ready.':'Use the QR with another phone, or enter the WhatsApp number for phone pairing.';
 $('#connection-help').textContent=d.storage_warning?`${help} ${d.storage_warning}`:help;
@@ -91,8 +91,8 @@ $('#pairing-qr').src=d.qr_code||'';
 $('#pairing-qr').classList.toggle('hidden',!d.qr_code);
 $('#pairing-code').textContent=d.pairing_code||'';
 $('#pairing-code').classList.toggle('hidden',!d.pairing_code);
-$('#pair-code-form').classList.toggle('hidden',connected);
-$('#start-qr').classList.toggle('hidden',connected);
+$('#pair-code-form').classList.toggle('hidden',linked);
+$('#start-qr').classList.toggle('hidden',linked);
 $('#start-qr').disabled=pairing;
 $('#pair-code-form').querySelector('button').disabled=pairing;
 $('#queue-card').classList.toggle('hidden',!connected);
@@ -153,6 +153,7 @@ class WhatsAppRuntime:
     qr_code: str | None = None
     pairing_code: str | None = None
     connect_task: Any | None = None
+    last_connect_attempt: float = 0
     connected: bool = False
     connection_error: str | None = None
     started_monotonic: float = 0
@@ -439,8 +440,19 @@ def create_app(
     async def connect_whatsapp(runtime: WhatsAppRuntime) -> None:
         task = runtime.connect_task
         if task is None or task.done():
+            now = time.monotonic()
+            if now - runtime.last_connect_attempt < 15:
+                return
             runtime.connection_error = None
-            runtime.connect_task = await runtime.client.connect()
+            runtime.last_connect_attempt = now
+            try:
+                runtime.connect_task = await runtime.client.connect()
+            except NeonizeError:
+                LOGGER.exception(
+                    "Could not start WhatsApp connection for user %s",
+                    runtime.user_id,
+                )
+                runtime.connection_error = "WhatsApp connection failed"
 
     async def deliver_message(
         application: FastAPI, runtime: WhatsAppRuntime, recipient: str, message: str
@@ -1033,6 +1045,16 @@ def create_app(
         runtime = await runtime_for(user_id)
         client = runtime.client
         linked = bool(client.is_logged_in)
+        connect_task = runtime.connect_task
+        if connect_task is not None and connect_task.done():
+            try:
+                connect_task.result()
+            except NeonizeError:
+                LOGGER.exception("Neonize connection failed for user %s", user_id)
+                runtime.connection_error = "WhatsApp connection failed"
+            runtime.connect_task = None
+        if linked and not runtime.connected:
+            await connect_whatsapp(runtime)
         connected = linked and runtime.connected
         connect_task = runtime.connect_task
         pairing = not linked and (
@@ -1040,29 +1062,6 @@ def create_app(
             or runtime.pairing_code is not None
             or connect_task is not None and not connect_task.done()
         )
-        if connect_task is not None and connect_task.done():
-            try:
-                connect_task.result()
-            except NeonizeError:
-                LOGGER.exception("Neonize connection failed for user %s", user_id)
-                runtime.connection_error = "WhatsApp connection failed"
-                return {
-                    "connected": False,
-                    "linked": linked,
-                    "pairing": False,
-                    "qr_code": None,
-                    "pairing_code": None,
-                    "error": runtime.connection_error,
-                    "storage_warning": (
-                        runtime.session_backup_error or runtime.storage_warning
-                    ),
-                    "uptime_seconds": int(
-                        time.monotonic() - runtime.started_monotonic
-                    ),
-                    "messages_sent": runtime.messages_sent,
-                    "console_events": runtime.console_events,
-                    "schedule": schedule_status(user_id),
-                }
         return {
             "connected": connected,
             "linked": linked,
